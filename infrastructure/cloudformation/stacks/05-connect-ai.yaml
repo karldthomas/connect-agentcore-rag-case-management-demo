@@ -115,11 +115,20 @@ Resources:
         Environment: !Ref EnvironmentName
         ManagedBy: cloudformation
 
+  HorizonVoiceOrchestrationPromptVersion:
+    Type: AWS::Wisdom::AIPromptVersion
+    DependsOn:
+      - HorizonVoiceOrchestrationPrompt
+    Properties:
+      AssistantId: !Select [1, !Split ["/", !Ref ConnectAiAssistantArn]]
+      AIPromptId: !GetAtt HorizonVoiceOrchestrationPrompt.AIPromptId
+
   HorizonVoiceOrchestrationAgentV2:
     Type: AWS::Wisdom::AIAgent
     DependsOn:
       - HorizonAgentCoreMcpIntegrationV2
       - HorizonVoiceOrchestrationPrompt
+      - HorizonVoiceOrchestrationPromptVersion
     Properties:
       AssistantId: !Ref ConnectAiAssistantArn
       Name: !Sub horizon-${EnvironmentName}-voice-orchestrator-v2
@@ -127,7 +136,7 @@ Resources:
       Type: ORCHESTRATION
       Configuration:
         OrchestrationAIAgentConfiguration:
-          OrchestrationAIPromptId: !GetAtt HorizonVoiceOrchestrationPrompt.AIPromptId
+          OrchestrationAIPromptId: !GetAtt HorizonVoiceOrchestrationPromptVersion.AIPromptVersionId
           ConnectInstanceArn: !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}
           Locale: en_US
           ToolConfigurations:
@@ -167,7 +176,6 @@ Resources:
                   caseDescription:
                     type: string
                     description: Complete, factual description of the repair or service issue provided by the resident.
-                    maxLength: 4000
                   caseCategory:
                     type: string
                     description: Maintenance category for the issue.
@@ -179,7 +187,6 @@ Resources:
                   caseSummary:
                     type: string
                     description: Short paraphrased issue summary for the resident-facing confirmation.
-                    maxLength: 180
                 required: [caseDescription, caseCategory, caseSeverity]
             - ToolName: search_knowledge_base
               ToolType: MODEL_CONTEXT_PROTOCOL
@@ -201,6 +208,15 @@ Resources:
         Project: horizon-residential
         Environment: !Ref EnvironmentName
         ManagedBy: cloudformation
+
+  HorizonVoiceOrchestrationAgentVersion:
+    Type: AWS::Wisdom::AIAgentVersion
+    DependsOn:
+      - HorizonVoiceOrchestrationAgentV2
+    Properties:
+      AssistantId: !Select [1, !Split ["/", !Ref ConnectAiAssistantArn]]
+      AIAgentId: !GetAtt HorizonVoiceOrchestrationAgentV2.AIAgentId
+      ModifiedTimeSeconds: !GetAtt HorizonVoiceOrchestrationAgentV2.ModifiedTimeSeconds
 
   HorizonVoiceMcpSecurityProfile:
     Type: AWS::Connect::SecurityProfile
@@ -342,6 +358,18 @@ Resources:
                   _respond(event, context, "SUCCESS", {}, physical_id or profile_id)
                   return
 
+              previous_agent_arn = (event.get("OldResourceProperties") or {}).get("AIAgentArn", "")
+              if request_type == "Update" and previous_agent_arn and previous_agent_arn != agent_arn:
+                  try:
+                      connect_client.disassociate_security_profiles(
+                          InstanceId=instance_id,
+                          EntityType="AI_AGENT",
+                          EntityArn=previous_agent_arn,
+                          SecurityProfiles=[{"Id": profile_id}],
+                      )
+                  except connect_client.exceptions.ResourceNotFoundException:
+                      pass
+
               connect_client.associate_security_profiles(
                   InstanceId=instance_id,
                   EntityType="AI_AGENT",
@@ -434,17 +462,19 @@ Resources:
     Type: Custom::ConnectOrchestrationBinding
     DependsOn:
       - HorizonVoiceOrchestrationAgentV2
+      - HorizonVoiceOrchestrationAgentVersion
       - HorizonOrchestrationBindingPermission
     Properties:
       ServiceToken: !GetAtt HorizonOrchestrationBindingFunction.Arn
       AssistantId: !Ref ConnectAiAssistantArn
-      AIAgentId: !GetAtt HorizonVoiceOrchestrationAgentV2.AIAgentId
+      AIAgentId: !GetAtt HorizonVoiceOrchestrationAgentVersion.AIAgentVersionId
       BindingRevision: !Ref ReleaseId
 
   HorizonVoiceSecurityProfileBinding:
     Type: Custom::ConnectAiSecurityProfileBinding
     DependsOn:
       - HorizonVoiceOrchestrationAgentV2
+      - HorizonVoiceOrchestrationAgentVersion
       - HorizonVoiceMcpSecurityProfile
       - HorizonOrchestrationBindingFunction
       - HorizonOrchestrationBindingPermission
@@ -453,7 +483,7 @@ Resources:
       Action: AssociateSecurityProfile
       InstanceId: !Ref ConnectInstanceId
       SecurityProfileArn: !GetAtt HorizonVoiceMcpSecurityProfile.SecurityProfileArn
-      AIAgentArn: !GetAtt HorizonVoiceOrchestrationAgentV2.AIAgentArn
+      AIAgentArn: !GetAtt HorizonVoiceOrchestrationAgentVersion.AIAgentArn
       BindingRevision: !Ref ReleaseId
 
 Outputs:
@@ -467,9 +497,9 @@ Outputs:
   AgentCoreMcpApplicationArn: {Value: !GetAtt HorizonAgentCoreMcpApplicationV2.ApplicationArn}
   AgentCoreMcpIntegrationAssociationId:
     Value: !GetAtt HorizonAgentCoreMcpIntegrationV2.IntegrationAssociationId
-  ConnectAiPromptId: {Value: !GetAtt HorizonVoiceOrchestrationPrompt.AIPromptId}
-  ConnectAiPromptArn: {Value: !GetAtt HorizonVoiceOrchestrationPrompt.AIPromptArn}
-  ConnectAiAgentId: {Value: !GetAtt HorizonVoiceOrchestrationAgentV2.AIAgentId}
-  ConnectAiAgentArn: {Value: !GetAtt HorizonVoiceOrchestrationAgentV2.AIAgentArn}
+  ConnectAiPromptId: {Value: !GetAtt HorizonVoiceOrchestrationPromptVersion.AIPromptVersionId}
+  ConnectAiPromptArn: {Value: !GetAtt HorizonVoiceOrchestrationPromptVersion.AIPromptArn}
+  ConnectAiAgentId: {Value: !GetAtt HorizonVoiceOrchestrationAgentVersion.AIAgentVersionId}
+  ConnectAiAgentArn: {Value: !GetAtt HorizonVoiceOrchestrationAgentVersion.AIAgentArn}
   ConnectAiMcpSecurityProfileArn: {Value: !GetAtt HorizonVoiceMcpSecurityProfile.SecurityProfileArn}
   ConnectAiOrchestrationBindingId: {Value: !Ref HorizonOrchestrationBinding}

@@ -371,7 +371,9 @@ def test_connect_ai_stack_declares_native_agentic_self_service_boundary() -> Non
     resource_types = {resource["Type"] for resource in resources.values()}
     assert {
         "AWS::Wisdom::AIPrompt",
+        "AWS::Wisdom::AIPromptVersion",
         "AWS::Wisdom::AIAgent",
+        "AWS::Wisdom::AIAgentVersion",
         "AWS::AppIntegrations::Application",
         "AWS::Connect::IntegrationAssociation",
         "AWS::Connect::SecurityProfile",
@@ -402,9 +404,15 @@ def test_connect_ai_stack_declares_native_agentic_self_service_boundary() -> Non
     assert "search_knowledge_base" in prompt_text
     assert "CreateMaintenanceCase" in prompt_text
     assert "explicit affirmative confirmation" in prompt_text
+    prompt_version = resources["HorizonVoiceOrchestrationPromptVersion"]
+    assert prompt_version["Type"] == "AWS::Wisdom::AIPromptVersion"
+    assert prompt_version["Properties"]["AssistantId"] == [1, ["/", "ConnectAiAssistantArn"]]
+    assert prompt_version["Properties"]["AIPromptId"] == "HorizonVoiceOrchestrationPrompt.AIPromptId"
     agent = resources["HorizonVoiceOrchestrationAgentV2"]["Properties"]
     assert agent["Type"] == "ORCHESTRATION"
+    assert "HorizonVoiceOrchestrationPromptVersion" in resources["HorizonVoiceOrchestrationAgentV2"]["DependsOn"]
     orchestration = agent["Configuration"]["OrchestrationAIAgentConfiguration"]
+    assert orchestration["OrchestrationAIPromptId"] == "HorizonVoiceOrchestrationPromptVersion.AIPromptVersionId"
     assert {tool["ToolType"] for tool in orchestration["ToolConfigurations"]} == {
         "RETURN_TO_CONTROL",
         "MODEL_CONTEXT_PROTOCOL",
@@ -418,6 +426,13 @@ def test_connect_ai_stack_declares_native_agentic_self_service_boundary() -> Non
     assert case_tool["ToolId"] == "CREATE_MAINTENANCE_CASE"
     assert case_tool["InputSchema"]["required"] == ["caseDescription", "caseCategory", "caseSeverity"]
     assert case_tool["InputSchema"]["properties"]["caseSeverity"]["enum"] == ["low", "normal", "high"]
+    assert "maxLength" not in case_tool["InputSchema"]["properties"]["caseDescription"]
+    assert "maxLength" not in case_tool["InputSchema"]["properties"]["caseSummary"]
+    agent_version = resources["HorizonVoiceOrchestrationAgentVersion"]
+    assert agent_version["Type"] == "AWS::Wisdom::AIAgentVersion"
+    assert agent_version["Properties"]["AssistantId"] == [1, ["/", "ConnectAiAssistantArn"]]
+    assert agent_version["Properties"]["AIAgentId"] == "HorizonVoiceOrchestrationAgentV2.AIAgentId"
+    assert agent_version["Properties"]["ModifiedTimeSeconds"] == "HorizonVoiceOrchestrationAgentV2.ModifiedTimeSeconds"
     security_profile = resources["HorizonVoiceMcpSecurityProfile"]["Properties"]
     assert security_profile["Permissions"] == ["Wisdom.View"]
     assert security_profile["Applications"] == [
@@ -431,9 +446,13 @@ def test_connect_ai_stack_declares_native_agentic_self_service_boundary() -> Non
     binding = resources["HorizonOrchestrationBinding"]
     assert binding["Type"] == "Custom::ConnectOrchestrationBinding"
     assert "HorizonVoiceOrchestrationAgentV2" in binding["DependsOn"]
+    assert "HorizonVoiceOrchestrationAgentVersion" in binding["DependsOn"]
+    assert binding["Properties"]["AIAgentId"] == "HorizonVoiceOrchestrationAgentVersion.AIAgentVersionId"
     security_binding = resources["HorizonVoiceSecurityProfileBinding"]
     assert security_binding["Type"] == "Custom::ConnectAiSecurityProfileBinding"
     assert "HorizonVoiceMcpSecurityProfile" in security_binding["DependsOn"]
+    assert "HorizonVoiceOrchestrationAgentVersion" in security_binding["DependsOn"]
+    assert security_binding["Properties"]["AIAgentArn"] == "HorizonVoiceOrchestrationAgentVersion.AIAgentArn"
     assert resources["HorizonOrchestrationBindingFunction"]["Properties"]["Handler"] == "index.handler"
     binding_actions = resources["HorizonOrchestrationBindingRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"][1]["Action"]
     assert {"wisdom:GetAssistant", "wisdom:UpdateAssistantAIAgent"} <= set(binding_actions)
