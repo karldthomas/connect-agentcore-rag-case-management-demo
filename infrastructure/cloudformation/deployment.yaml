@@ -21,12 +21,15 @@ stacks:
   - id: 05-agentcore
     template: stacks/05-agentcore.yaml
     depends_on: [00-foundation, 02-property-system, 03-knowledge, 04-connect]
+  - id: 05-connect-ai
+    template: stacks/05-connect-ai.yaml
+    depends_on: [04-connect, 05-agentcore]
   - id: 05-prompts
     template: stacks/05-prompts.yaml
     depends_on: [01-state]
   - id: 06-connect-config
     template: stacks/06-connect-config.yaml
-    depends_on: [01-state, 02-property-system, 03-knowledge, 04-connect, 05-agentcore, 05-prompts]
+    depends_on: [01-state, 02-property-system, 03-knowledge, 04-connect, 05-agentcore, 05-connect-ai, 05-prompts]
   - id: 07-workflow
     template: stacks/07-workflow.yaml
     depends_on: [01-state, 02-property-system, 04-connect, 05-agentcore, 06-connect-config]

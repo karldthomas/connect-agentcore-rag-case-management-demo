@@ -138,6 +138,12 @@ def deploy_all(args: argparse.Namespace) -> dict[str, Any]:
             "ConnectInstanceId": args.connect_instance_id,
             "ConnectPhoneNumberId": args.connect_phone_number_id or "",
             "ConnectPhoneNumber": args.connect_phone_number or "",
+            "ConnectAiAssistantArn": getattr(args, "connect_ai_assistant_arn", "") or "",
+            "ConnectInstanceAlias": getattr(args, "connect_instance_alias", "") or "",
+            "ConnectMcpIntegrationIdentifier": (
+                getattr(args, "connect_mcp_integration_identifier", "")
+                or f"horizon-{args.environment}-agentcore-mcp"
+            ),
             "ConnectMediaBucketArn": args.connect_media_bucket_arn or "",
             "CognitoCallbackUrl": _normalize_callback_url(
                 args.cognito_callback_url or context.get("CognitoCallbackUrl", "")
@@ -198,10 +204,36 @@ def deploy_all(args: argparse.Namespace) -> dict[str, Any]:
             knowledge_base_id = str(context.get("CF_OUT_KnowledgeBaseId") or "").strip()
             if knowledge_base_id:
                 parameters["KnowledgeBaseId"] = knowledge_base_id
+            instance_alias = str(getattr(args, "connect_instance_alias", "") or "").strip()
+            if instance_alias:
+                parameters["ConnectInstanceAlias"] = instance_alias
+            integration_identifier = str(
+                context.get("ConnectMcpIntegrationIdentifier") or ""
+            ).strip()
+            if integration_identifier:
+                parameters["ConnectMcpIntegrationIdentifier"] = integration_identifier
         if stack_id == "05-prompts":
             parameter_sources = {
                 "AppConfigApplicationId": ("CF_OUT_AppConfigApplicationId",),
                 "AppConfigEnvironmentId": ("CF_OUT_AppConfigEnvironmentId",),
+            }
+            for parameter_name, context_keys in parameter_sources.items():
+                value = next(
+                    (
+                        str(context.get(key) or "").strip()
+                        for key in context_keys
+                        if str(context.get(key) or "").strip()
+                    ),
+                    "",
+                )
+                if value:
+                    parameters[parameter_name] = value
+        if stack_id == "05-connect-ai":
+            parameter_sources = {
+                "AgentCoreGatewayUrl": ("CF_OUT_GatewayUrl",),
+                "AgentCoreGatewayId": ("CF_OUT_GatewayId",),
+                "ConnectAiAssistantArn": ("ConnectAiAssistantArn",),
+                "ConnectMcpIntegrationIdentifier": ("ConnectMcpIntegrationIdentifier",),
             }
             for parameter_name, context_keys in parameter_sources.items():
                 value = next(
@@ -239,6 +271,7 @@ def deploy_all(args: argparse.Namespace) -> dict[str, Any]:
                 "KnowledgeIntakePromptArn": ("CF_OUT_KnowledgeIntakePromptArn",),
                 "KnowledgeSynthesisPromptArn": ("CF_OUT_KnowledgeSynthesisPromptArn",),
                 "KnowledgeAgentPromptArn": ("CF_OUT_KnowledgeAgentPromptArn",),
+                "ConnectAiAssistantArn": ("CF_OUT_ConnectAiAssistantArn",),
             }
             for parameter_name, context_keys in parameter_sources.items():
                 value = next(
@@ -354,11 +387,26 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stack")
     parser.add_argument("--from", dest="start_stack")
     parser.add_argument("--connect-instance-id", default=os.environ.get("CONNECT_INSTANCE_ID"))
+    parser.add_argument(
+        "--connect-instance-alias",
+        default=os.environ.get("CONNECT_INSTANCE_ALIAS"),
+        help="Amazon Connect instance alias used for the AgentCore MCP gateway OIDC discovery URL.",
+    )
     parser.add_argument("--connect-phone-number-id", default=os.environ.get("CONNECT_PHONE_NUMBER_ID"))
     parser.add_argument("--connect-phone-number", default=os.environ.get("CONNECT_PHONE_NUMBER"))
     parser.add_argument("--connect-media-bucket-arn", default=os.environ.get("CONNECT_MEDIA_BUCKET_ARN"))
     parser.add_argument("--cognito-callback-url", default=os.environ.get("COGNITO_CALLBACK_URL"))
     parser.add_argument("--connect-csr-queue-id", default=os.environ.get("CONNECT_CSR_QUEUE_ID"))
+    parser.add_argument(
+        "--connect-ai-assistant-arn",
+        default=os.environ.get("CONNECT_AI_ASSISTANT_ARN"),
+        help="ARN of the Wisdom Assistant already associated with the Connect instance.",
+    )
+    parser.add_argument(
+        "--connect-mcp-integration-identifier",
+        default=os.environ.get("CONNECT_MCP_INTEGRATION_IDENTIFIER"),
+        help="Connect Customer MCP integration identifier and AgentCore JWT audience.",
+    )
     parser.add_argument("--manage-phone-number", action="store_true")
     parser.add_argument("--phone-number-prefix", default="+1661")
     parser.add_argument(
@@ -392,6 +440,10 @@ def main() -> int:
     args = parser.parse_args()
     if not args.connect_instance_id and not args.prompts_only:
         parser.error("--connect-instance-id or CONNECT_INSTANCE_ID is required")
+    if not args.connect_instance_alias and not args.prompts_only:
+        parser.error("--connect-instance-alias or CONNECT_INSTANCE_ALIAS is required")
+    if not args.connect_ai_assistant_arn and not args.prompts_only:
+        parser.error("--connect-ai-assistant-arn or CONNECT_AI_ASSISTANT_ARN is required")
     deploy_all(args)
     return 0
 

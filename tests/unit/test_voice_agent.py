@@ -140,6 +140,72 @@ def test_connect_preflight_selects_nova_sonic_without_case_lookup(monkeypatch) -
     assert response["hasScheduledService"] == "false"
 
 
+def test_connect_agent_case_action_creates_and_correlates_case(monkeypatch) -> None:
+    for name, value in {
+        "HORIZON_PROFILES_DOMAIN_NAME": "horizon-dev-profiles",
+        "AWS_ACCOUNT_ID": "123456789012",
+        "AWS_REGION": "us-east-1",
+        "HORIZON_ENVIRONMENT": "dev",
+        "HORIZON_CONNECT_INSTANCE_ID": "instance-voice",
+        "HORIZON_CASES_DOMAIN_ID": "domain-voice",
+        "HORIZON_MAINTENANCE_TEMPLATE_ID": "template-maintenance",
+        "HORIZON_CASE_RESIDENT_ID_FIELD_ID": "field-resident",
+        "HORIZON_CASE_WORK_ORDER_ID_FIELD_ID": "field-work-order",
+        "HORIZON_CASE_WORK_ORDER_STATUS_FIELD_ID": "field-status",
+        "HORIZON_CASE_SCHEDULED_FOR_FIELD_ID": "field-scheduled",
+        "HORIZON_CASE_ISSUE_CATEGORY_FIELD_ID": "field-category",
+        "HORIZON_CASE_ISSUE_DESCRIPTION_FIELD_ID": "field-description",
+        "HORIZON_CASE_URGENCY_FIELD_ID": "field-urgency",
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(voice_agent.time, "sleep", lambda _: None)
+    resident = {
+        "resident_id": "resident-001",
+        "first_name": "Maya",
+        "last_name": "Chen",
+        "email": "maya.chen@example.synthetic",
+        "phone": "+19195550111",
+        "property_id": "property-lakeview",
+        "unit_id": "unit-001",
+    }
+    monkeypatch.setattr(voice_agent, "_resident_context", lambda phone: (resident, False))
+    cases = _FakeCases()
+    profiles = _FakeProfiles()
+
+    def client(service: str):
+        return cases if service == "connectcases" else profiles
+
+    monkeypatch.setattr(voice_agent.boto3, "client", client)
+    response = voice_agent.handler(
+        {
+            "Details": {
+                "ContactData": {
+                    "ContactId": "contact-agent-case-001",
+                    "CustomerEndpoint": {"Address": "+1 (919) 555-0111"},
+                },
+                "Parameters": {
+                    "caseAction": "create",
+                    "caseDescription": "The air conditioner is not cooling",
+                    "caseCategory": "hvac",
+                    "caseSeverity": "normal",
+                    "caseSummary": "a cooling problem",
+                },
+            }
+        },
+        None,
+    )
+
+    assert response["caseCreated"] == "true"
+    assert response["caseAction"] == "created"
+    assert response["caseId"] == "case-voice-001"
+    assert "cooling problem" in response["caseConfirmationMessage"]
+    assert len(cases.calls) == 1
+    assert cases.related_calls[0]["type"] == "Contact"
+    assert cases.related_calls[0]["content"]["contact"]["contactArn"].endswith(
+        "/contact/contact-agent-case-001"
+    )
+
+
 def test_voice_fulfillment_creates_work_order_and_case(monkeypatch) -> None:
     monkeypatch.setenv("HORIZON_PROFILES_DOMAIN_NAME", "horizon-dev-profiles")
     monkeypatch.setenv("AWS_ACCOUNT_ID", "123456789012")

@@ -10,6 +10,9 @@ Parameters:
   ConnectPhoneNumberId: {Type: String, Default: ''}
   ConnectPhoneNumber: {Type: String, Default: ''}
   ConnectCsrQueueId: {Type: String, Default: ''}
+  ConnectAiAssistantArn:
+    Type: String
+    Description: CloudFormation-managed Connect Customer assistant used by the QInConnect intent.
   PropertyApiUrl:
     Type: String
     Default: ''
@@ -85,7 +88,7 @@ Parameters:
     Description: Optional E.164 prefix used when ManagePhoneNumber is true.
   NovaSonicModelId:
     Type: String
-    Default: amazon.nova-2-5-sonic
+    Default: amazon.nova-2-sonic-v1:0
     AllowedPattern: '^amazon\.nova-[a-z0-9.-]+(?::[a-z0-9.-]+)?$'
     Description: Bedrock foundation model used by the Lex locale for native Nova Sonic speech-to-speech.
 
@@ -190,7 +193,7 @@ Resources:
               },
               "Transitions": {
                 "NextAction": "horizon-select-conversation-mode",
-                "Errors": [{"NextAction": "horizon-greeting", "ErrorType": "NoMatchingError"}],
+                "Errors": [{"NextAction": "horizon-select-conversation-mode", "ErrorType": "NoMatchingError"}],
                 "Conditions": []
               }
             },
@@ -201,14 +204,14 @@ Resources:
                 "ComparisonValue": "$.External.conversationMode"
               },
               "Transitions": {
-                "NextAction": "horizon-check-returning-caller",
+                "NextAction": "horizon-nova-sonic-voice",
                 "Conditions": [
                   {
                     "NextAction": "horizon-nova-sonic-voice",
                     "Condition": {"Operator": "Equals", "Operands": ["connect_nova_sonic"]}
                   }
                 ],
-                "Errors": [{"NextAction": "horizon-check-returning-caller", "ErrorType": "NoMatchingCondition"}]
+                "Errors": [{"NextAction": "horizon-nova-sonic-voice", "ErrorType": "NoMatchingCondition"}]
               }
             },
             {
@@ -220,8 +223,32 @@ Resources:
                 "TextToSpeechStyle": "None"
               },
               "Transitions": {
-                "NextAction": "horizon-greeting",
-                "Errors": [{"NextAction": "horizon-greeting", "ErrorType": "NoMatchingError"}],
+                "NextAction": "horizon-create-q-session",
+                "Errors": [{"NextAction": "horizon-create-q-session", "ErrorType": "NoMatchingError"}],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-create-q-session",
+              "Type": "CreateWisdomSession",
+              "Parameters": {
+                "WisdomAssistantArn": "${ConnectAiAssistantArn}"
+              },
+              "Transitions": {
+                "NextAction": "horizon-store-q-session",
+                "Errors": [{"NextAction": "horizon-csr-message", "ErrorType": "NoMatchingError"}],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-store-q-session",
+              "Type": "UpdateContactData",
+              "Parameters": {
+                "WisdomSessionArn": "$.Wisdom.SessionArn"
+              },
+              "Transitions": {
+                "NextAction": "horizon-check-returning-caller",
+                "Errors": [{"NextAction": "horizon-csr-message", "ErrorType": "NoMatchingError"}],
                 "Conditions": []
               }
             },
@@ -286,70 +313,107 @@ Resources:
                 }
               },
               "Transitions": {
-                "NextAction": "horizon-voice-check-success",
+                "NextAction": "horizon-agent-return",
                 "Errors": [
                   {"NextAction": "horizon-voice-fallback", "ErrorType": "InputTimeLimitExceeded"},
-                  {"NextAction": "horizon-voice-check-success", "ErrorType": "NoMatchingError"},
-                  {"NextAction": "horizon-voice-check-success", "ErrorType": "NoMatchingCondition"}
+                  {"NextAction": "horizon-agent-return", "ErrorType": "NoMatchingError"},
+                  {"NextAction": "horizon-agent-return", "ErrorType": "NoMatchingCondition"}
                 ],
                 "Conditions": []
               }
             },
             {
-              "Identifier": "horizon-voice-check-success",
+              "Identifier": "horizon-agent-return",
               "Type": "Compare",
               "Parameters": {
-                "ComparisonValue": "$.Lex.DialogState"
+                "ComparisonValue": "$.Lex.SessionAttributes.Tool"
               },
               "Transitions": {
-                "NextAction": "horizon-voice-check-escalation",
-                "Conditions": [
-                  {
-                    "NextAction": "horizon-voice-check-knowledge-answer",
-                    "Condition": {"Operator": "Equals", "Operands": ["Fulfilled"]}
-                  },
-                  {
-                    "NextAction": "horizon-csr-message",
-                    "Condition": {"Operator": "Equals", "Operands": ["Failed"]}
-                  }
-                ],
-                "Errors": [
-                  {"NextAction": "horizon-csr-message", "ErrorType": "NoMatchingCondition"}
-                ]
-              }
-            },
-            {
-              "Identifier": "horizon-voice-check-knowledge-answer",
-              "Type": "Compare",
-              "Parameters": {
-                "ComparisonValue": "$.Lex.SessionAttributes.knowledgeDecision"
-              },
-              "Transitions": {
-                "NextAction": "horizon-case-confirmation",
+                "NextAction": "horizon-voice-fallback",
                 "Conditions": [
                   {
                     "NextAction": "horizon-disconnect",
-                    "Condition": {"Operator": "Equals", "Operands": ["ANSWER"]}
+                    "Condition": {"Operator": "Equals", "Operands": ["Complete"]}
+                  },
+                  {
+                    "NextAction": "horizon-disconnect",
+                    "Condition": {"Operator": "Equals", "Operands": ["COMPLETE"]}
+                  },
+                  {
+                    "NextAction": "horizon-csr-message",
+                    "Condition": {"Operator": "Equals", "Operands": ["Escalate"]}
+                  },
+                  {
+                    "NextAction": "horizon-csr-message",
+                    "Condition": {"Operator": "Equals", "Operands": ["ESCALATE"]}
+                  },
+                  {
+                    "NextAction": "horizon-case-create",
+                    "Condition": {"Operator": "Equals", "Operands": ["CreateMaintenanceCase"]}
+                  },
+                  {
+                    "NextAction": "horizon-case-create",
+                    "Condition": {"Operator": "Equals", "Operands": ["CREATE_MAINTENANCE_CASE"]}
                   }
                 ],
-                "Errors": [{"NextAction": "horizon-case-confirmation", "ErrorType": "NoMatchingCondition"}]
+                "Errors": [{"NextAction": "horizon-csr-message", "ErrorType": "NoMatchingCondition"}]
               }
             },
             {
-              "Identifier": "horizon-voice-check-escalation",
-              "Type": "Compare",
+              "Identifier": "horizon-case-create",
+              "Type": "InvokeLambdaFunction",
               "Parameters": {
-                "ComparisonValue": "$.Lex.SessionAttributes.escalateToCsr"
+                "LambdaFunctionARN": "${HorizonVoiceAgentFunction.Arn}",
+                "InvocationTimeLimitSeconds": "8",
+                "InvocationType": "SYNCHRONOUS",
+                "LambdaInvocationAttributes": {
+                  "caseAction": "create",
+                  "caseDescription": "$.Lex.SessionAttributes.caseDescription",
+                  "caseCategory": "$.Lex.SessionAttributes.caseCategory",
+                  "caseSeverity": "$.Lex.SessionAttributes.caseSeverity",
+                  "caseSummary": "$.Lex.SessionAttributes.caseSummary",
+                  "contactId": "$.ContactId"
+                },
+                "ResponseValidation": {"ResponseType": "STRING_MAP"}
               },
               "Transitions": {
-                "NextAction": "horizon-case-confirmation",
+                "NextAction": "horizon-case-result",
+                "Errors": [{"NextAction": "horizon-voice-fallback", "ErrorType": "NoMatchingError"}],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-case-result",
+              "Type": "Compare",
+              "Parameters": {
+                "ComparisonValue": "$.External.caseCreated"
+              },
+              "Transitions": {
+                "NextAction": "horizon-case-failure-route",
+                "Conditions": [
+                  {
+                    "NextAction": "horizon-case-confirmation",
+                    "Condition": {"Operator": "Equals", "Operands": ["true"]}
+                  }
+                ],
+                "Errors": [{"NextAction": "horizon-voice-fallback", "ErrorType": "NoMatchingCondition"}]
+              }
+            },
+            {
+              "Identifier": "horizon-case-failure-route",
+              "Type": "Compare",
+              "Parameters": {
+                "ComparisonValue": "$.External.caseNeedsCsr"
+              },
+              "Transitions": {
+                "NextAction": "horizon-voice-fallback",
                 "Conditions": [
                   {
                     "NextAction": "horizon-csr-message",
                     "Condition": {"Operator": "Equals", "Operands": ["true"]}
                   }
                 ],
-                "Errors": [{"NextAction": "horizon-case-confirmation", "ErrorType": "NoMatchingCondition"}]
+                "Errors": [{"NextAction": "horizon-voice-fallback", "ErrorType": "NoMatchingCondition"}]
               }
             },
             {
@@ -404,7 +468,7 @@ Resources:
               "Identifier": "horizon-case-confirmation",
               "Type": "MessageParticipant",
               "Parameters": {
-                "Text": "Your request is recorded. We will follow up soon. Thank you for calling Horizon Residential."
+                "Text": "$.External.caseConfirmationMessage"
               },
               "Transitions": {
                 "NextAction": "horizon-disconnect",
@@ -473,8 +537,32 @@ Resources:
                 "ResponseValidation": {"ResponseType": "STRING_MAP"}
               },
               "Transitions": {
+                "NextAction": "horizon-chat-create-q-session",
+                "Errors": [{"NextAction": "horizon-chat-create-q-session", "ErrorType": "NoMatchingError"}],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-chat-create-q-session",
+              "Type": "CreateWisdomSession",
+              "Parameters": {
+                "WisdomAssistantArn": "${ConnectAiAssistantArn}"
+              },
+              "Transitions": {
+                "NextAction": "horizon-chat-store-q-session",
+                "Errors": [{"NextAction": "horizon-chat-csr-message", "ErrorType": "NoMatchingError"}],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-chat-store-q-session",
+              "Type": "UpdateContactData",
+              "Parameters": {
+                "WisdomSessionArn": "$.Wisdom.SessionArn"
+              },
+              "Transitions": {
                 "NextAction": "horizon-chat-check-returning-caller",
-                "Errors": [{"NextAction": "horizon-chat-greeting", "ErrorType": "NoMatchingError"}],
+                "Errors": [{"NextAction": "horizon-chat-csr-message", "ErrorType": "NoMatchingError"}],
                 "Conditions": []
               }
             },
@@ -541,70 +629,107 @@ Resources:
                 }
               },
               "Transitions": {
-                "NextAction": "horizon-chat-check-success",
+                "NextAction": "horizon-chat-agent-return",
                 "Errors": [
                   {"NextAction": "horizon-chat-fallback", "ErrorType": "InputTimeLimitExceeded"},
-                  {"NextAction": "horizon-chat-check-success", "ErrorType": "NoMatchingError"},
-                  {"NextAction": "horizon-chat-check-success", "ErrorType": "NoMatchingCondition"}
+                  {"NextAction": "horizon-chat-agent-return", "ErrorType": "NoMatchingError"},
+                  {"NextAction": "horizon-chat-agent-return", "ErrorType": "NoMatchingCondition"}
                 ],
                 "Conditions": []
               }
             },
             {
-              "Identifier": "horizon-chat-check-success",
+              "Identifier": "horizon-chat-agent-return",
               "Type": "Compare",
               "Parameters": {
-                "ComparisonValue": "$.Lex.DialogState"
+                "ComparisonValue": "$.Lex.SessionAttributes.Tool"
               },
               "Transitions": {
-                "NextAction": "horizon-chat-check-escalation",
-                "Conditions": [
-                  {
-                    "NextAction": "horizon-chat-check-knowledge-answer",
-                    "Condition": {"Operator": "Equals", "Operands": ["Fulfilled"]}
-                  },
-                  {
-                    "NextAction": "horizon-chat-csr-message",
-                    "Condition": {"Operator": "Equals", "Operands": ["Failed"]}
-                  }
-                ],
-                "Errors": [
-                  {"NextAction": "horizon-chat-csr-message", "ErrorType": "NoMatchingCondition"}
-                ]
-              }
-            },
-            {
-              "Identifier": "horizon-chat-check-knowledge-answer",
-              "Type": "Compare",
-              "Parameters": {
-                "ComparisonValue": "$.Lex.SessionAttributes.knowledgeDecision"
-              },
-              "Transitions": {
-                "NextAction": "horizon-chat-case-confirmation",
+                "NextAction": "horizon-chat-fallback",
                 "Conditions": [
                   {
                     "NextAction": "horizon-chat-disconnect",
-                    "Condition": {"Operator": "Equals", "Operands": ["ANSWER"]}
+                    "Condition": {"Operator": "Equals", "Operands": ["Complete"]}
+                  },
+                  {
+                    "NextAction": "horizon-chat-disconnect",
+                    "Condition": {"Operator": "Equals", "Operands": ["COMPLETE"]}
+                  },
+                  {
+                    "NextAction": "horizon-chat-csr-message",
+                    "Condition": {"Operator": "Equals", "Operands": ["Escalate"]}
+                  },
+                  {
+                    "NextAction": "horizon-chat-csr-message",
+                    "Condition": {"Operator": "Equals", "Operands": ["ESCALATE"]}
+                  },
+                  {
+                    "NextAction": "horizon-chat-case-create",
+                    "Condition": {"Operator": "Equals", "Operands": ["CreateMaintenanceCase"]}
+                  },
+                  {
+                    "NextAction": "horizon-chat-case-create",
+                    "Condition": {"Operator": "Equals", "Operands": ["CREATE_MAINTENANCE_CASE"]}
                   }
                 ],
-                "Errors": [{"NextAction": "horizon-chat-case-confirmation", "ErrorType": "NoMatchingCondition"}]
+                "Errors": [{"NextAction": "horizon-chat-csr-message", "ErrorType": "NoMatchingCondition"}]
               }
             },
             {
-              "Identifier": "horizon-chat-check-escalation",
-              "Type": "Compare",
+              "Identifier": "horizon-chat-case-create",
+              "Type": "InvokeLambdaFunction",
               "Parameters": {
-                "ComparisonValue": "$.Lex.SessionAttributes.escalateToCsr"
+                "LambdaFunctionARN": "${HorizonVoiceAgentFunction.Arn}",
+                "InvocationTimeLimitSeconds": "8",
+                "InvocationType": "SYNCHRONOUS",
+                "LambdaInvocationAttributes": {
+                  "caseAction": "create",
+                  "caseDescription": "$.Lex.SessionAttributes.caseDescription",
+                  "caseCategory": "$.Lex.SessionAttributes.caseCategory",
+                  "caseSeverity": "$.Lex.SessionAttributes.caseSeverity",
+                  "caseSummary": "$.Lex.SessionAttributes.caseSummary",
+                  "contactId": "$.ContactId"
+                },
+                "ResponseValidation": {"ResponseType": "STRING_MAP"}
               },
               "Transitions": {
-                "NextAction": "horizon-chat-case-confirmation",
+                "NextAction": "horizon-chat-case-result",
+                "Errors": [{"NextAction": "horizon-chat-fallback", "ErrorType": "NoMatchingError"}],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-chat-case-result",
+              "Type": "Compare",
+              "Parameters": {
+                "ComparisonValue": "$.External.caseCreated"
+              },
+              "Transitions": {
+                "NextAction": "horizon-chat-case-failure-route",
+                "Conditions": [
+                  {
+                    "NextAction": "horizon-chat-case-confirmation",
+                    "Condition": {"Operator": "Equals", "Operands": ["true"]}
+                  }
+                ],
+                "Errors": [{"NextAction": "horizon-chat-fallback", "ErrorType": "NoMatchingCondition"}]
+              }
+            },
+            {
+              "Identifier": "horizon-chat-case-failure-route",
+              "Type": "Compare",
+              "Parameters": {
+                "ComparisonValue": "$.External.caseNeedsCsr"
+              },
+              "Transitions": {
+                "NextAction": "horizon-chat-fallback",
                 "Conditions": [
                   {
                     "NextAction": "horizon-chat-csr-message",
                     "Condition": {"Operator": "Equals", "Operands": ["true"]}
                   }
                 ],
-                "Errors": [{"NextAction": "horizon-chat-case-confirmation", "ErrorType": "NoMatchingCondition"}]
+                "Errors": [{"NextAction": "horizon-chat-fallback", "ErrorType": "NoMatchingCondition"}]
               }
             },
             {
@@ -659,7 +784,7 @@ Resources:
               "Identifier": "horizon-chat-case-confirmation",
               "Type": "MessageParticipant",
               "Parameters": {
-                "Text": "Thanks. A maintenance team member will follow up."
+                "Text": "$.External.caseConfirmationMessage"
               },
               "Transitions": {
                 "NextAction": "horizon-chat-disconnect",
@@ -742,6 +867,13 @@ Resources:
               - Effect: Allow
                 Action: bedrock:InvokeModel
                 Resource: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${NovaSonicModelId}
+              - Effect: Allow
+                Action:
+                  - wisdom:CreateSession
+                  - wisdom:GetAssistant
+                  - wisdom:SendMessage
+                  - wisdom:GetNextMessage
+                Resource: '*'
       Tags:
         - Key: Project
           Value: horizon-residential
@@ -752,7 +884,7 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub horizon-${EnvironmentName}-voice-agent
-      Description: Connect/Lex code hook that lets the LLM route resident support requests and create tagged maintenance Cases.
+      Description: Connect entry metadata lookup; the Lex alias has no conversational Lambda code hook.
       CodeUri: ../../..
       Handler: integrations.voice_agent.handler
       Runtime: python3.12
@@ -899,7 +1031,7 @@ Resources:
     Type: AWS::Lex::Bot
     Properties:
       Name: !Sub horizon-${EnvironmentName}-voice-agent
-      Description: Native Nova Sonic speech-to-speech maintenance intake bot for the Horizon Residential demonstration.
+      Description: Native Nova Sonic speech-to-speech transport for the Horizon Residential Connect AI agent.
       RoleArn: !GetAtt HorizonLexBotRole.Arn
       AutoBuildBotLocales: true
       DataPrivacy:
@@ -914,93 +1046,22 @@ Resources:
           Value: 'True'
       BotLocales:
         - LocaleId: en_US
-          Description: English resident support intake using native Nova Sonic speech-to-speech; the application owns routing and escalation.
+          Description: English resident support voice transport using native Nova Sonic speech-to-speech and Q in Connect agentic self-service.
           NluConfidenceThreshold: 0.35
           UnifiedSpeechSettings:
             SpeechFoundationModel:
               ModelArn: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${NovaSonicModelId}
               VoiceId: Matthew
-          SlotTypes:
-            - Name: CallbackNumberChoice
-              Description: Whether the demo should use the inbound caller number or another callback number.
-              SlotTypeValues:
-                - SampleValue:
-                    Value: called_from
-                  Synonyms:
-                    - Value: the number I called from
-                    - Value: this number
-                    - Value: same number
-                    - Value: current number
-                    - Value: yes
-                    - Value: sure
-                    - Value: okay
-                    - Value: use this number
-                - SampleValue:
-                    Value: another_number
-                  Synonyms:
-                    - Value: another number
-                    - Value: a different number
-                    - Value: use a new number
-                    - Value: other number
-              ValueSelectionSetting:
-                ResolutionStrategy: TOP_RESOLUTION
           Intents:
-            - Name: HorizonRequestIntent
-              Description: Capture a resident turn for the LLM support and escalation boundary.
-              SampleUtterances:
-                - Utterance: My air conditioner is not working
-                - Utterance: My air conditioner is broken
-                - Utterance: The heater is not working
-                - Utterance: I have a water leak
-                - Utterance: My sink is clogged
-                - Utterance: The lights are out
-                - Utterance: My refrigerator is broken
-                - Utterance: I need to report a maintenance issue
-                - Utterance: Is this covered by the home warranty
-                - Utterance: Does the home warranty cover this problem
-                - Utterance: What should I do about this repair
-                - Utterance: How do I request maintenance
-                - Utterance: What happens after I report a maintenance issue
-                - Utterance: Is my broken heater covered and can someone fix it
-                - Utterance: What should I do if there is a water leak
-                - Utterance: I have a question about my maintenance request
-                - Utterance: I need help
-                - Utterance: I have a question
-                - Utterance: Can you help me
-                - Utterance: I need support
-                - Utterance: I want to check on a request
-                - Utterance: When will the technician arrive
-              Slots:
-                - Name: CallbackNumberChoice
-                  Description: Use the called-from number or another callback number.
-                  SlotTypeName: CallbackNumberChoice
-                  ValueElicitationSetting:
-                    SlotConstraint: Optional
-                    PromptSpecification:
-                      MaxRetries: 2
-                      MessageGroupsList:
-                        - Message:
-                            PlainTextMessage:
-                              Value: Would you like us to call back the number you called from, or use another number?
-                - Name: CallbackNumber
-                  Description: Optional alternate callback number for the demo.
-                  SlotTypeName: AMAZON.PhoneNumber
-                  ValueElicitationSetting:
-                    SlotConstraint: Optional
-              SlotPriorities:
-                - Priority: 1
-                  SlotName: CallbackNumberChoice
-                - Priority: 2
-                  SlotName: CallbackNumber
-              FulfillmentCodeHook:
-                Enabled: true
-                IsActive: true
+            - Name: QinConnectIntent
+              ParentIntentSignature: AMAZON.QInConnectIntent
+              Description: Send every unmatched resident utterance to the Connect Customer orchestration agent.
+              QInConnectIntentConfiguration:
+                QInConnectAssistantConfiguration:
+                  AssistantArn: !Ref ConnectAiAssistantArn
             - Name: FallbackIntent
               ParentIntentSignature: AMAZON.FallbackIntent
-              Description: Technical Lex catch-all; the Lambda sends the utterance to the LLM boundary.
-              FulfillmentCodeHook:
-                Enabled: true
-                IsActive: true
+              Description: Technical Lex fallback; the QInConnect intent is the conversational path.
 
   HorizonVoiceAgentBotVersion:
     Type: AWS::Lex::BotVersion
@@ -1023,30 +1084,15 @@ Resources:
         - LocaleId: en_US
           BotAliasLocaleSetting:
             Enabled: true
-            CodeHookSpecification:
-              LambdaCodeHook:
-                CodeHookInterfaceVersion: '1.0'
-                LambdaArn: !GetAtt HorizonVoiceAgentFunction.Arn
       BotAliasTags:
         - Key: Project
           Value: horizon-residential
         - Key: Environment
           Value: !Ref EnvironmentName
 
-  HorizonVoiceAgentInvokePermission:
-    Type: AWS::Lambda::Permission
-    Properties:
-      Action: lambda:InvokeFunction
-      FunctionName: !Ref HorizonVoiceAgentFunction
-      Principal: lexv2.amazonaws.com
-      SourceArn: !GetAtt HorizonVoiceAgentAlias.Arn
-      SourceAccount: !Ref AWS::AccountId
-
   HorizonLexBotIntegration:
     Type: AWS::Connect::IntegrationAssociation
-    DependsOn:
-      - HorizonVoiceAgentAlias
-      - HorizonVoiceAgentInvokePermission
+    DependsOn: HorizonVoiceAgentAlias
     Properties:
       InstanceId: !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}
       IntegrationArn: !GetAtt HorizonVoiceAgentAlias.Arn

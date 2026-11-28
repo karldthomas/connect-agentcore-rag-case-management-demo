@@ -47,7 +47,7 @@
       },
       "Transitions": {
         "NextAction": "horizon-select-conversation-mode",
-        "Errors": [{"NextAction": "horizon-greeting", "ErrorType": "NoMatchingError"}],
+        "Errors": [{"NextAction": "horizon-select-conversation-mode", "ErrorType": "NoMatchingError"}],
         "Conditions": []
       }
     },
@@ -58,14 +58,14 @@
         "ComparisonValue": "$.External.conversationMode"
       },
       "Transitions": {
-        "NextAction": "horizon-check-returning-caller",
+        "NextAction": "horizon-nova-sonic-voice",
         "Conditions": [
           {
             "NextAction": "horizon-nova-sonic-voice",
             "Condition": {"Operator": "Equals", "Operands": ["connect_nova_sonic"]}
           }
         ],
-        "Errors": [{"NextAction": "horizon-check-returning-caller", "ErrorType": "NoMatchingCondition"}]
+        "Errors": [{"NextAction": "horizon-nova-sonic-voice", "ErrorType": "NoMatchingCondition"}]
       }
     },
     {
@@ -77,8 +77,32 @@
         "TextToSpeechStyle": "None"
       },
       "Transitions": {
-        "NextAction": "horizon-greeting",
-        "Errors": [{"NextAction": "horizon-greeting", "ErrorType": "NoMatchingError"}],
+        "NextAction": "horizon-create-q-session",
+        "Errors": [{"NextAction": "horizon-create-q-session", "ErrorType": "NoMatchingError"}],
+        "Conditions": []
+      }
+    },
+    {
+      "Identifier": "horizon-create-q-session",
+      "Type": "CreateWisdomSession",
+      "Parameters": {
+        "WisdomAssistantArn": "CONNECT_AI_ASSISTANT_ARN"
+      },
+      "Transitions": {
+        "NextAction": "horizon-store-q-session",
+        "Errors": [{"NextAction": "horizon-csr-message", "ErrorType": "NoMatchingError"}],
+        "Conditions": []
+      }
+    },
+    {
+      "Identifier": "horizon-store-q-session",
+      "Type": "UpdateContactData",
+      "Parameters": {
+        "WisdomSessionArn": "$.Wisdom.SessionArn"
+      },
+      "Transitions": {
+        "NextAction": "horizon-check-returning-caller",
+        "Errors": [{"NextAction": "horizon-csr-message", "ErrorType": "NoMatchingError"}],
         "Conditions": []
       }
     },
@@ -139,53 +163,107 @@
         "LexTimeoutSeconds": {"Text": "240"}
       },
       "Transitions": {
-        "NextAction": "horizon-voice-check-success",
+        "NextAction": "horizon-agent-return",
         "Errors": [
           {"NextAction": "horizon-voice-fallback", "ErrorType": "InputTimeLimitExceeded"},
-          {"NextAction": "horizon-voice-check-success", "ErrorType": "NoMatchingError"},
-          {"NextAction": "horizon-voice-check-success", "ErrorType": "NoMatchingCondition"}
+          {"NextAction": "horizon-agent-return", "ErrorType": "NoMatchingError"},
+          {"NextAction": "horizon-agent-return", "ErrorType": "NoMatchingCondition"}
         ],
         "Conditions": []
       }
     },
     {
-      "Identifier": "horizon-voice-check-success",
+      "Identifier": "horizon-agent-return",
       "Type": "Compare",
       "Parameters": {
-        "ComparisonValue": "$.Lex.DialogState"
+        "ComparisonValue": "$.Lex.SessionAttributes.Tool"
       },
       "Transitions": {
-        "NextAction": "horizon-voice-check-escalation",
+        "NextAction": "horizon-case-failure-route",
         "Conditions": [
           {
-            "NextAction": "horizon-case-confirmation",
-            "Condition": {"Operator": "Equals", "Operands": ["Fulfilled"]}
+            "NextAction": "horizon-disconnect",
+            "Condition": {"Operator": "Equals", "Operands": ["Complete"]}
+          },
+          {
+            "NextAction": "horizon-disconnect",
+            "Condition": {"Operator": "Equals", "Operands": ["COMPLETE"]}
           },
           {
             "NextAction": "horizon-csr-message",
-            "Condition": {"Operator": "Equals", "Operands": ["Failed"]}
+            "Condition": {"Operator": "Equals", "Operands": ["Escalate"]}
+          },
+          {
+            "NextAction": "horizon-csr-message",
+            "Condition": {"Operator": "Equals", "Operands": ["ESCALATE"]}
+          },
+          {
+            "NextAction": "horizon-case-create",
+            "Condition": {"Operator": "Equals", "Operands": ["CreateMaintenanceCase"]}
+          },
+          {
+            "NextAction": "horizon-case-create",
+            "Condition": {"Operator": "Equals", "Operands": ["CREATE_MAINTENANCE_CASE"]}
           }
         ],
-        "Errors": [
-          {"NextAction": "horizon-csr-message", "ErrorType": "NoMatchingCondition"}
-        ]
+        "Errors": [{"NextAction": "horizon-csr-message", "ErrorType": "NoMatchingCondition"}]
       }
     },
     {
-      "Identifier": "horizon-voice-check-escalation",
-      "Type": "Compare",
+      "Identifier": "horizon-case-create",
+      "Type": "InvokeLambdaFunction",
       "Parameters": {
-        "ComparisonValue": "$.Lex.SessionAttributes.escalateToCsr"
+        "LambdaFunctionARN": "VOICE_AGENT_LAMBDA_ARN",
+        "InvocationTimeLimitSeconds": "8",
+        "InvocationType": "SYNCHRONOUS",
+        "LambdaInvocationAttributes": {
+          "caseAction": "create",
+          "caseDescription": "$.Lex.SessionAttributes.caseDescription",
+          "caseCategory": "$.Lex.SessionAttributes.caseCategory",
+          "caseSeverity": "$.Lex.SessionAttributes.caseSeverity",
+          "caseSummary": "$.Lex.SessionAttributes.caseSummary",
+          "contactId": "$.ContactId"
+        },
+        "ResponseValidation": {"ResponseType": "STRING_MAP"}
       },
       "Transitions": {
-        "NextAction": "horizon-case-confirmation",
+        "NextAction": "horizon-case-result",
+        "Errors": [{"NextAction": "horizon-voice-fallback", "ErrorType": "NoMatchingError"}],
+        "Conditions": []
+      }
+    },
+    {
+      "Identifier": "horizon-case-result",
+      "Type": "Compare",
+      "Parameters": {
+        "ComparisonValue": "$.External.caseCreated"
+      },
+      "Transitions": {
+        "NextAction": "horizon-case-failure-route",
+        "Conditions": [
+          {
+            "NextAction": "horizon-case-confirmation",
+            "Condition": {"Operator": "Equals", "Operands": ["true"]}
+          }
+        ],
+        "Errors": [{"NextAction": "horizon-voice-fallback", "ErrorType": "NoMatchingCondition"}]
+      }
+    },
+    {
+      "Identifier": "horizon-case-failure-route",
+      "Type": "Compare",
+      "Parameters": {
+        "ComparisonValue": "$.External.caseNeedsCsr"
+      },
+      "Transitions": {
+        "NextAction": "horizon-voice-fallback",
         "Conditions": [
           {
             "NextAction": "horizon-csr-message",
             "Condition": {"Operator": "Equals", "Operands": ["true"]}
           }
         ],
-        "Errors": [{"NextAction": "horizon-case-confirmation", "ErrorType": "NoMatchingCondition"}]
+        "Errors": [{"NextAction": "horizon-voice-fallback", "ErrorType": "NoMatchingCondition"}]
       }
     },
     {
@@ -240,7 +318,7 @@
       "Identifier": "horizon-case-confirmation",
       "Type": "MessageParticipant",
       "Parameters": {
-        "Text": "Your request is recorded. We will follow up soon. Thank you for calling Horizon Residential."
+        "Text": "$.External.caseConfirmationMessage"
       },
       "Transitions": {
         "NextAction": "horizon-disconnect",

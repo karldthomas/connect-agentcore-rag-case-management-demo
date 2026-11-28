@@ -83,9 +83,9 @@ flowchart LR
 
 | Concern | `lex_bounded` | `lex_agent` | `connect_nova_sonic` |
 | --- | --- | --- | --- |
-| Transport | Amazon Lex V2 plus the existing Lambda code hook | Amazon Lex V2 plus the existing Lambda code hook | Amazon Connect voice flow with an Amazon Nova Sonic speech-to-speech Lex locale; the same Lambda code hook remains the application boundary |
+| Transport | Amazon Lex V2 plus the bounded Lambda code hook | Amazon Lex V2 plus the bounded Lambda code hook | Amazon Connect voice flow with a native Nova Sonic Lex locale and `AMAZON.QInConnectIntent`; no conversational Lambda code hook |
 | Orchestration | Application intake, retrieval, and synthesis sequence | AgentCore owns the bounded read-only tool loop | Connect owns audio transport and flow routing; Nova Sonic owns speech understanding/generation while Lex and Lambda own intents, knowledge, and Case boundaries |
-| Retrieval | Application-managed Bedrock Knowledge Base `Retrieve` calls | Read-only `search_knowledge_base` Gateway tool | Shared Lex/Lambda RAG path; the model receives no direct Case API or write tool |
+| Retrieval | Application-managed Bedrock Knowledge Base `Retrieve` calls | Read-only `search_knowledge_base` Gateway tool | The Connect orchestration agent calls the same read-only `search_knowledge_base` Gateway tool through MCP; the model receives no direct Case API or write tool |
 | Fallback | Default and fail-closed mode | Falls back to bounded Lex when unavailable | Falls back to bounded Lex when AppConfig is unavailable or invalid |
 | Writes and authorization | Application-owned confirmation and Case writer | Same | Same shared server-side authorization, confirmation, and idempotency boundary |
 
@@ -93,10 +93,10 @@ AppConfig selects the implementation at contact entry; it does not replace
 authorization or decide whether a Case may be written. The mode flag is
 `horizon_conversation_mode` with the values `lex_bounded`, `lex_agent`, and
 `connect_nova_sonic`. The entry Lambda resolves it once and returns the mode as
-Connect flow data. The managed inbound flow either starts the Lex path or
-applies the Nova-compatible Set voice action before starting the same bounded
-Case-aware Lex transaction. If the flag is missing, malformed, or unavailable,
-the resolver uses `lex_bounded`.
+Connect flow data. The managed inbound flow selects either the bounded Lex
+alias or the Nova Sonic alias. If an AppConfig path exists but is unavailable
+or malformed, the resolver uses `lex_bounded`; when no dynamic path is
+configured, the deployment's `connect_nova_sonic` environment default is used.
 The legacy `horizon_knowledge_true_agent` boolean remains accepted for
 backward-compatible Lex-only configurations.
 
@@ -106,25 +106,33 @@ The `connect_nova_sonic` mode is native speech-to-speech from the caller's
 perspective: Amazon Connect receives phone audio and returns expressive speech
 through the same call. The media and routing loop remain managed by Connect;
 the Lex `en_US` locale is configured with CloudFormation `UnifiedSpeechSettings`
-for the `amazon.nova-2-5-sonic` Bedrock foundation model. At contact entry:
+for the `amazon.nova-2-sonic-v1:0` Bedrock foundation model. At contact entry:
 
 1. The inbound flow invokes `HorizonVoiceAgentFunction` synchronously. The
-   Lambda reads the AppConfig mode and returns it as Connect external data.
-2. For `connect_nova_sonic`, the flow uses the Set voice action
-   (`UpdateContactTextToSpeechVoice`) to select the Nova-compatible `Matthew`
-   voice and Generative speaking style.
-3. Connect starts the Lex V2 integration. The bot locale's unified speech
-   configuration sends the voice interaction through Nova Sonic, so the model
-   handles speech understanding and speech generation rather than a separate
-   Lex ASR plus Polly TTS pair. Connect still manages the flow and Lex dialog
-   state.
-4. The Lambda runs the configured intake/RAG or maintenance path and returns
-   text plus validated session attributes. Lex and the application retain the
-   intent/code-hook boundary; Nova Sonic renders the resulting response as
-   speech.
-5. If the resident confirms a maintenance request, the existing application
-   transaction resolves context and creates or updates the Connect Case. The
-   voice path never gives the model a direct Case-write capability.
+   Lambda resolves the AppConfig mode and returns it as Connect external data;
+   this is entry routing, not the Nova conversation loop.
+2. For `connect_nova_sonic`, the flow uses
+   `UpdateContactTextToSpeechVoice` to select the generative `Matthew` voice,
+   creates a Connect Customer `WisdomSession`, and stores its session ARN on
+   the contact.
+3. Connect starts the Nova alias through `ConnectParticipantWithLexBot`. Its
+   `en_US` locale uses `UnifiedSpeechSettings` with the configured
+   `amazon.nova-2-sonic-v1:0` foundation model and the
+   `AMAZON.QInConnectIntent`. That intent hands the conversation to the
+   Connect Customer orchestration agent, so the caller's audio is handled by
+   the native speech-to-speech path rather than a custom ASR/Polly loop.
+4. The Connect orchestration agent uses the read-only MCP
+   `search_knowledge_base` tool and its Return-to-Control tools (`Complete`,
+   `Escalate`, and `CreateMaintenanceCase`). Nova Sonic generates the spoken
+   response; the Lambda is not invoked for each conversational turn.
+5. `CreateMaintenanceCase` is the trusted write boundary. Connect returns the
+   validated tool arguments to the flow, which invokes the Lambda Case writer
+   with the contact and caller context. The model never receives a direct Case
+   API or identity-selection capability.
+
+The legacy Lex modes retain the Lambda-backed application path in
+`integrations/voice_agent.py`; they are useful for comparison and fail-closed
+operation, but they are not part of the native Nova speech-to-speech loop.
 
 The implementation is deliberately Connect-managed rather than a custom raw
 audio WebSocket. The deployed flow still uses the CloudFormation-managed
@@ -141,11 +149,16 @@ flowchart LR
     entry --> mode{AppConfig<br/>conversation mode}
 
     mode -->|connect_nova_sonic| voice[Set voice<br/>Matthew / Generative]
-    voice --> lex[Lex V2 locale + Nova Sonic<br/>native speech-to-speech + Lambda code hook]
+    voice --> qsession[CreateWisdomSession<br/>Connect Customer assistant]
+    qsession --> nova[ConnectParticipantWithLexBot<br/>Nova Sonic Lex alias]
+    nova --> qintent[AMAZON.QInConnectIntent]
+    qintent --> novaAgent[Connect Customer<br/>orchestration agent]
+    novaAgent --> mcp[AgentCore MCP<br/>search_knowledge_base]
+    novaAgent --> control[Return-to-Control<br/>Complete / Escalate / CreateMaintenanceCase]
     mode -->|lex_bounded| bounded[Lex + bounded<br/>knowledge path]
     mode -->|lex_agent| agent[Lex + true AgentCore<br/>knowledge path]
 
-    lex --> app[Application<br/>authorization and transactions]
+    control --> app[Application<br/>authorization and transactions]
     bounded --> app
     agent --> app
     app --> knowledge[Knowledge/RAG<br/>Bedrock KB or read-only Gateway]
@@ -159,8 +172,9 @@ flowchart LR
     class knowledge,cases durable;
 ```
 
-The high-level voice branch expands into these CloudFormation-managed Connect
-contact-flow actions:
+The current Nova voice branch expands into these CloudFormation-managed Connect
+contact-flow actions. The Lambda appears for entry metadata and the trusted
+Case write; it is not a conversational code hook for the Nova alias:
 
 ```mermaid
 flowchart LR
@@ -171,36 +185,45 @@ flowchart LR
         record --> preflight[InvokeLambdaFunction<br/>returning caller + AppConfig mode]
         preflight --> mode{Compare<br/>$.External.conversationMode}
         mode -->|connect_nova_sonic| voice[Set voice / UpdateContactTextToSpeechVoice<br/>Generative / Matthew]
-        mode -->|lex_bounded or lex_agent| returning{Compare<br/>$.External.hasScheduledService}
-        voice --> returning
+        mode -->|connect_nova_sonic| returning{Compare<br/>$.External.hasScheduledService}
+        voice --> qsession[CreateWisdomSession<br/>Connect Customer assistant]
+        qsession --> qdata[UpdateContactData<br/>store $.Wisdom.SessionArn]
+        qdata --> returning
 
         returning -->|true| scheduled[MessageParticipant<br/>scheduled service message]
         returning -->|false| greeting[MessageParticipant<br/>Horizon greeting]
-        scheduled --> lex[ConnectParticipantWithLexBot<br/>Lex V2 + Nova Sonic S2S locale<br/>Lambda code hook / 240-second timeout]
-        greeting --> lex
+        scheduled --> nova[ConnectParticipantWithLexBot<br/>Nova Sonic alias / QInConnect<br/>240-second timeout]
+        greeting --> nova
 
-        lex --> outcome{Compare<br/>$.Lex.DialogState<br/>+ escalateToCsr}
-        outcome -->|Fulfilled| caseMessage[MessageParticipant<br/>Case confirmation]
-        outcome -->|Failed / escalate| csrMessage[MessageParticipant<br/>CSR transfer message]
-        outcome -->|Input timeout| fallback[MessageParticipant<br/>voice fallback]
-        caseMessage --> disconnect[DisconnectParticipant]
+        nova --> toolReturn{Compare<br/>$.Lex.SessionAttributes.Tool}
+        toolReturn -->|Complete| disconnect[DisconnectParticipant]
+        toolReturn -->|Escalate| csrMessage[MessageParticipant<br/>CSR transfer message]
+        toolReturn -->|CreateMaintenanceCase| caseCreate[InvokeLambdaFunction<br/>trusted Case writer]
+        toolReturn -->|unknown / error| csrMessage
+
+        caseCreate --> caseResult{Compare<br/>$.External.caseCreated}
+        caseResult -->|true| caseMessage[MessageParticipant<br/>Case confirmation]
+        caseResult -->|false| caseFailure{Compare<br/>$.External.caseNeedsCsr}
+        caseFailure -->|true| csrMessage
+        caseFailure -->|false / error| fallback
+        caseMessage --> disconnect
         fallback --> disconnect
         csrMessage --> queue[UpdateContactTargetQueue<br/>TransferContactToQueue]
         queue --> disconnect
     end
 
     caller --> record
-    lex --> app[VoiceAgentFunction<br/>RAG, AgentCore, Case policy]
-    app --> knowledge[Bedrock KB or<br/>read-only Gateway]
-    app --> cases[Amazon Connect Cases<br/>after confirmation]
+    nova --> orchestration[Connect Customer<br/>orchestration agent]
+    orchestration --> knowledge[AgentCore MCP<br/>search_knowledge_base]
+    caseCreate --> cases[Amazon Connect Cases<br/>after confirmation]
 
     classDef source fill:#eef2ff,stroke:#4f46e5,color:#111827;
     classDef action fill:#ecfdf5,stroke:#059669,color:#111827;
     classDef decision fill:#f0fdf4,stroke:#059669,color:#111827;
     classDef durable fill:#fff7ed,stroke:#ea580c,color:#111827;
     class caller source;
-    class record,preflight,voice,scheduled,greeting,lex,caseMessage,csrMessage,fallback,queue,disconnect,app action;
-    class mode,returning,outcome decision;
+    class record,preflight,voice,qsession,qdata,scheduled,greeting,nova,orchestration,caseCreate,caseMessage,csrMessage,fallback,queue,disconnect action;
+    class mode,returning,toolReturn,caseResult,caseFailure decision;
     class knowledge,cases durable;
 ```
 
@@ -249,10 +272,12 @@ and idempotent.
 
 ## How the RAG system works
 
-The Lex knowledge path has one evidence contract and two execution modes around
-a Bedrock Knowledge Base. `connect_nova_sonic` is the configured default;
-`lex_bounded` is the fail-closed path and `lex_agent` is selected by the
-conversation-mode flag without changing the session or Case boundaries.
+The knowledge system has one evidence contract and three selectable execution
+paths around a Bedrock Knowledge Base. `connect_nova_sonic` is the configured
+default and retrieves through the Connect orchestration agent's read-only MCP
+tool. `lex_bounded` is the fail-closed application path, while `lex_agent`
+uses the parallel AgentCore read-only tool loop through the bounded Lex alias.
+None of the paths gives a model direct Case-write access.
 
 ```mermaid
 flowchart TD
@@ -277,7 +302,7 @@ flowchart TD
 flowchart LR
     flag[AppConfig conversation mode] -->|lex_bounded| bounded2[Bounded Lex path]
     flag -->|lex_agent| agent2[True-agent Lex path]
-    flag -->|connect_nova_sonic| nova2[Connect voice branch]
+    flag -->|connect_nova_sonic| nova2[Nova Sonic + QInConnect]
     bounded2 --> intake2[Intake LLM]
     intake2 --> retrieve2[Application-managed KB Retrieve]
     retrieve2 --> synth2[Synthesis LLM]
@@ -285,9 +310,12 @@ flowchart LR
     loop -->|0..3 read-only searches| tool[search_knowledge_base]
     tool --> kb3[Bedrock Knowledge Base]
     kb3 --> loop
+    nova2 --> novaLoop[Connect Customer<br/>orchestration agent]
+    novaLoop -->|read-only MCP search| tool
     synth2 --> contract[Shared validated decision contract]
     loop --> contract
-    nova2 --> contract
+    novaLoop --> control[Return-to-Control<br/>Complete / Escalate / Case]
+    control --> contract
     contract --> caseBoundary[Shared Case confirmation boundary]
 ```
 
@@ -302,23 +330,30 @@ flowchart LR
    to call the read-only `search_knowledge_base` Gateway tool, can make up to
    three standalone searches for a multipart question, and receives each
    result as untrusted evidence before producing the same structured decision.
-4. Each bounded query or true-agent tool call reaches Bedrock Knowledge Bases
-   with `Retrieve`. The application-managed path merges duplicate evidence;
-   the true-agent adapter collects and validates evidence IDs returned by the
-   tool before accepting the model's answer.
-5. Both modes must answer every grounded information need, use only validated
-   evidence IDs, and choose `ANSWER`, `ANSWER_WITH_CASE_OFFER`, `CLARIFY`, or
-   `ESCALATE`. Application code applies the emergency boundary, limits output,
-   persists short-lived conversation state, and appends a Case confirmation
-   only when the model identified a separate maintenance request.
+4. In Nova mode, the Connect Customer orchestration agent calls the same
+   read-only Gateway tool through MCP. The application-managed path merges
+   duplicate evidence; the AgentCore and Nova adapters collect and validate
+   evidence IDs returned by the tool before accepting the model's answer.
+5. Each bounded query or agent tool call reaches Bedrock Knowledge Bases with
+   `Retrieve`. The Nova path keeps this retrieval inside the orchestration
+   agent; the Lambda is not a per-turn fulfillment hook.
+6. All paths must answer every grounded information need and use only
+   validated evidence. The bounded and AgentCore paths choose `ANSWER`,
+   `ANSWER_WITH_CASE_OFFER`, `CLARIFY`, or `ESCALATE`; the Nova orchestration
+   agent expresses the same outcome through its concise response or a
+   Return-to-Control action. Application code applies the emergency boundary,
+   limits output, persists short-lived conversation state, and writes a Case
+   only after explicit confirmation.
 
 The AppConfig mode flag is `horizon_conversation_mode`, initially set to
 `connect_nova_sonic`. `01-state.yaml` owns the AppConfig application, environment,
 hosted feature-flag profile, and deployment; the DynamoDB
 `HorizonKnowledgeSessionTable` stores only short-lived clarification and Case
 offer state. The Lambda AppConfig extension serves a cached configuration on
-localhost. If it is absent or returns malformed data, the application uses the
-bounded Lex path.
+localhost. When the dynamic configuration path is configured but the extension
+is absent, times out, or returns malformed data, the application uses the
+bounded Lex path. If no dynamic path is configured at all, the explicit
+`HORIZON_CONVERSATION_MODE` environment default is used.
 
 The model owns the meaning of the request. A symptom, the word “maintenance,”
 or a document mentioning a possible review does not automatically create a Case
@@ -421,30 +456,27 @@ The server-side fulfillment path then:
    duplicate work orders or comments.
 
 ```mermaid
-sequenceDiagram
-    participant R as Resident
-    participant K as Knowledge path
-    participant A as Application
-    participant C as Connect Cases
-    participant P as Property API
+flowchart LR
+    resident[Resident] --> connect[Amazon Connect<br/>Nova Sonic voice flow]
+    connect --> agent[Connect Customer<br/>orchestration agent]
+    agent --> search[AgentCore MCP<br/>read-only knowledge search]
+    search --> agent
+    agent --> offer[Grounded answer<br/>and Case offer when needed]
+    offer --> confirmation{Resident confirms Case?}
+    confirmation -->|No| close[Complete<br/>without a Case write]
+    confirmation -->|Yes| tool[CreateMaintenanceCase<br/>Return-to-Control]
 
-    R->>K: Ask question or request service
-    K-->>R: Grounded answer and, when needed, Case offer
-    R->>A: Explicit yes/no confirmation
-    alt Yes
-        A->>P: Resolve resident and property context
-        A->>C: Find active Case
-        alt Existing active Case
-            A->>C: Add Case comment and related contact
-        else No active Case
-            A->>C: Create Case with work-order fields
-            A->>C: Add related contact
-        end
-        C-->>A: Stable Case ID
-        A-->>R: Confirmation and callback details
-    else No
-        A-->>R: Close without a Case write
-    end
+    tool --> flow[Connect contact flow<br/>route tool and session attributes]
+    flow --> writer[VoiceAgentFunction<br/>trusted Case writer]
+    writer --> property[Property API + Customer Profiles<br/>resolve resident context]
+    property --> cases[Connect Cases<br/>find active Case]
+    cases --> active{Existing active Case?}
+    active -->|Yes| comment[Add Case comment<br/>and related contact]
+    active -->|No| create[Create Case<br/>with work-order fields]
+    create --> related[Add related contact]
+    comment --> caseId[Stable Case ID]
+    related --> caseId
+    caseId --> result[Confirmation<br/>and callback details]
 ```
 
 The Case carries the work-order status, scheduled service time, technician or

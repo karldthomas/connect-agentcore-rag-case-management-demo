@@ -63,6 +63,7 @@ ACTIVE_WORK_ORDER_STATUSES = {"open", "pending", "scheduled", "in_progress"}
 MIN_SCOPE_CONFIDENCE = 0.70
 CASE_SEARCH_RETRY_DELAYS_SECONDS = (0.5, 1.0, 2.0)
 REQUEST_INTENT_NAME = "HorizonRequestIntent"
+CREATE_MAINTENANCE_CASE_TOOL = "CreateMaintenanceCase"
 KNOWLEDGE_FOLLOW_UP_PROMPT = "Do you have anything else I can help you with?"
 KNOWLEDGE_FOLLOW_UP_REPROMPT = "Please say yes if you have another question, or no if you are done."
 SCHEDULED_SERVICE_TERMS = (
@@ -568,6 +569,7 @@ def _active_work_order(
     *,
     expected_work_order_id: str = "",
     active_only: bool = True,
+    retry_delays_seconds: tuple[float, ...] | None = None,
 ) -> dict[str, Any] | None:
     """Find a resident's active or request-correlated work order in Cases.
 
@@ -583,7 +585,8 @@ def _active_work_order(
     if not domain_id or not resident_field_id or not work_order_field_id:
         return None
 
-    for attempt in range(len(CASE_SEARCH_RETRY_DELAYS_SECONDS) + 1):
+    retry_delays = CASE_SEARCH_RETRY_DELAYS_SECONDS if retry_delays_seconds is None else retry_delays_seconds
+    for attempt in range(len(retry_delays) + 1):
         next_token = ""
         while True:
             request: dict[str, Any] = {
@@ -642,13 +645,13 @@ def _active_work_order(
             next_token = str(response.get("nextToken") or "").strip()
             if not next_token:
                 break
-        if attempt < len(CASE_SEARCH_RETRY_DELAYS_SECONDS):
+        if attempt < len(retry_delays):
             LOGGER.info(
                 "no active maintenance Case found resident_id=%s retry=%s",
                 resident_id,
                 attempt + 1,
             )
-            time.sleep(CASE_SEARCH_RETRY_DELAYS_SECONDS[attempt])
+            time.sleep(retry_delays[attempt])
     return None
 
 
@@ -1146,6 +1149,8 @@ def _connect_preflight(event: dict[str, Any]) -> dict[str, str]:
             scheduledFor="",
             scheduledMessage="",
         )
+
+
     if not phone:
         return response(
             hasScheduledService="false",
@@ -1187,6 +1192,174 @@ def _connect_preflight(event: dict[str, Any]) -> dict[str, str]:
             scheduledFor="",
             scheduledMessage="",
         )
+
+
+def _connect_case_result(
+    *,
+    created: bool,
+    message: str,
+    case_id: str = "",
+    work_order_id: str = "",
+    resident_id: str = "",
+    needs_csr: bool = False,
+    action: str = "",
+) -> dict[str, str]:
+    """Return the flat string map expected by a Connect Lambda block."""
+
+    return {
+        "caseCreated": "true" if created else "false",
+        "caseNeedsCsr": "true" if needs_csr else "false",
+        "caseAction": action,
+        "caseId": case_id,
+        "workOrderId": work_order_id,
+        "residentId": resident_id,
+        "caseConfirmationMessage": message,
+    }
+
+
+def _connect_case_parameters(event: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    details = event.get("Details") if isinstance(event, dict) else {}
+    details = details if isinstance(details, dict) else {}
+    contact_data = details.get("ContactData")
+    contact_data = contact_data if isinstance(contact_data, dict) else {}
+    parameters = details.get("Parameters")
+    parameters = parameters if isinstance(parameters, dict) else {}
+    return contact_data, parameters
+
+
+def _connect_case_description(parameters: dict[str, Any]) -> str:
+    """Normalize an agent-supplied issue before it reaches a Case field."""
+
+    value = " ".join(str(parameters.get("caseDescription") or parameters.get("description") or "").split())
+    if not value:
+        raise VoiceFulfillmentError("the maintenance case description was empty")
+    return value[:4000]
+
+
+def _connect_create_maintenance_case(
+    event: dict[str, Any],
+    *,
+    cases_client: Any | None = None,
+    profiles_client: Any | None = None,
+) -> dict[str, str]:
+    """Create or update the Connect Case selected by the voice AI agent.
+
+    The orchestration agent supplies only the confirmed issue details. The
+    Lambda derives caller identity and the Connect contact from ContactData,
+    resolves the resident through the property API, and performs the durable
+    Cases transaction. This is deliberately a flow action rather than a
+    model-visible property-store write, so the model cannot choose a resident,
+    contact, or authorization context.
+    """
+
+    contact_data, parameters = _connect_case_parameters(event)
+    endpoint = contact_data.get("CustomerEndpoint")
+    endpoint = endpoint if isinstance(endpoint, dict) else {}
+    caller_phone = _normalize_phone(str(endpoint.get("Address") or parameters.get("phoneNumber") or ""))
+    contact_id = str(contact_data.get("ContactId") or parameters.get("contactId") or "").strip()
+    description = _connect_case_description(parameters)
+    requested_category = str(parameters.get("caseCategory") or parameters.get("category") or "")
+    requested_severity = str(parameters.get("caseSeverity") or parameters.get("severity") or "")
+    category = _category(description, requested_category)
+    detected_severity = _severity(description, "")
+    severity = "emergency" if detected_severity == "emergency" else _severity(description, requested_severity)
+
+    if not caller_phone:
+        return _connect_case_result(
+            created=False,
+            needs_csr=True,
+            message="I could not verify the calling number. I’ll connect you with a representative.",
+        )
+    if severity == "emergency":
+        return _connect_case_result(
+            created=False,
+            needs_csr=True,
+            message="This may be urgent. I’ll connect you with a representative for immediate help.",
+        )
+
+    request_seed = contact_id or caller_phone
+    request_id = (
+        f"connect-case:{request_seed}:"
+        f"{hashlib.sha256(description.casefold().encode('utf-8')).hexdigest()[:16]}"
+    )
+    cases_client = cases_client or boto3.client("connectcases")
+    profiles_client = profiles_client or boto3.client("customer-profiles")
+    resident, _ = _resident_context(caller_phone)
+    resident_id = str(resident.get("resident_id") or "").strip()
+    if not resident_id:
+        raise VoiceFulfillmentError("resident context did not include a resident identifier")
+
+    existing_work_order = _active_work_order(
+        resident_id,
+        cases_client,
+        retry_delays_seconds=(),
+    )
+    if existing_work_order and existing_work_order.get("case_id"):
+        case_id = str(existing_work_order["case_id"])
+        _add_case_comment(case_id, description, request_id, caller_phone, cases_client)
+        _ensure_case_contact(case_id, contact_id, cases_client=cases_client)
+        summary = _clean_agentcore_summary(str(parameters.get("caseSummary") or ""), description)
+        summary = summary or _fallback_summary(category)
+        scheduled_for = _scheduled_service_time(existing_work_order)
+        return _connect_case_result(
+            created=True,
+            action="updated",
+            case_id=case_id,
+            work_order_id=str(existing_work_order.get("work_order_id") or ""),
+            resident_id=resident_id,
+            message=(
+                f"I understood that your issue is {summary}. "
+                f"I added it to your existing maintenance case. Your service call is scheduled for {scheduled_for}."
+            ),
+        )
+
+    work_order = _new_case_work_order(resident_id, description, category, severity, request_id)
+    existing_request = _active_work_order(
+        resident_id,
+        cases_client,
+        expected_work_order_id=str(work_order["work_order_id"]),
+        active_only=False,
+        retry_delays_seconds=(),
+    )
+    if existing_request and existing_request.get("case_id"):
+        case_id = str(existing_request["case_id"])
+        _ensure_case_contact(case_id, contact_id, cases_client=cases_client)
+        return _connect_case_result(
+            created=True,
+            action="already_recorded",
+            case_id=case_id,
+            work_order_id=str(work_order["work_order_id"]),
+            resident_id=resident_id,
+            message=f"Your maintenance request is already recorded in Case {case_id}.",
+        )
+
+    profile_arn = _profile_arn(caller_phone, resident, profiles_client)
+    case = _create_case(
+        resident,
+        work_order,
+        description,
+        severity,
+        profile_arn,
+        request_id,
+        cases_client,
+        callback_phone=caller_phone,
+        channel="voice",
+    )
+    _ensure_case_contact(case["case_id"], contact_id, cases_client=cases_client)
+    summary = _clean_agentcore_summary(str(parameters.get("caseSummary") or ""), description)
+    summary = summary or _fallback_summary(category)
+    callback_number = _display_phone(caller_phone)
+    return _connect_case_result(
+        created=True,
+        action="created",
+        case_id=case["case_id"],
+        work_order_id=str(work_order["work_order_id"]),
+        resident_id=resident_id,
+        message=(
+            f"I understood that your issue is {summary}. "
+            f"Your maintenance case is recorded. We will call you back at {callback_number}."
+        ),
+    )
 
 
 def _lex_response(
@@ -1560,6 +1733,18 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
 
     request = event if isinstance(event, dict) else {}
     if isinstance(request.get("Details"), dict):
+        _, parameters = _connect_case_parameters(request)
+        if str(parameters.get("caseAction") or "").casefold() == "create":
+            try:
+                return _connect_create_maintenance_case(request)
+            except Exception as exc:
+                LOGGER.exception("Connect voice agent Case action failed")
+                return _connect_case_result(
+                    created=False,
+                    needs_csr=True,
+                    message="I could not finish recording the maintenance request. I’ll connect you with a representative.",
+                    action=type(exc).__name__,
+                )
         return _connect_preflight(request)
     if request.get("invocationSource") != "FulfillmentCodeHook":
         return _lex_response(

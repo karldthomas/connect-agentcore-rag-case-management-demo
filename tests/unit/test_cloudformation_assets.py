@@ -67,11 +67,23 @@ def test_horizon_flow_asset_is_valid_connect_flow() -> None:
     }
     lex_action = next(action for action in payload["Actions"] if action["Type"] == "ConnectParticipantWithLexBot")
     assert lex_action["Parameters"]["LexSessionAttributes"]["phoneNumber"] == "$.CustomerEndpoint.Address"
-    check_success = next(action for action in payload["Actions"] if action["Identifier"] == "horizon-voice-check-success")
-    assert check_success["Type"] == "Compare"
-    assert check_success["Parameters"]["ComparisonValue"] == "$.Lex.DialogState"
-    assert check_success["Transitions"]["NextAction"] == "horizon-voice-check-escalation"
-    assert check_success["Transitions"]["Conditions"][0]["Condition"]["Operands"] == ["Fulfilled"]
+    q_session = next(action for action in payload["Actions"] if action["Identifier"] == "horizon-create-q-session")
+    assert q_session["Type"] == "CreateWisdomSession"
+    q_return = next(action for action in payload["Actions"] if action["Identifier"] == "horizon-agent-return")
+    assert q_return["Parameters"]["ComparisonValue"] == "$.Lex.SessionAttributes.Tool"
+    q_return_operands = {
+        condition["Condition"]["Operands"][0]
+        for condition in q_return["Transitions"]["Conditions"]
+    }
+    assert {"CreateMaintenanceCase", "CREATE_MAINTENANCE_CASE"} <= q_return_operands
+    case_create = next(action for action in payload["Actions"] if action["Identifier"] == "horizon-case-create")
+    assert case_create["Type"] == "InvokeLambdaFunction"
+    assert case_create["Parameters"]["LambdaInvocationAttributes"]["caseAction"] == "create"
+    assert case_create["Parameters"]["LambdaInvocationAttributes"]["caseDescription"] == (
+        "$.Lex.SessionAttributes.caseDescription"
+    )
+    case_result = next(action for action in payload["Actions"] if action["Identifier"] == "horizon-case-result")
+    assert case_result["Parameters"]["ComparisonValue"] == "$.External.caseCreated"
     assert any(action["Type"] == "InvokeLambdaFunction" for action in payload["Actions"])
     selector = next(
         action for action in payload["Actions"] if action["Identifier"] == "horizon-select-conversation-mode"
@@ -155,7 +167,7 @@ def test_connect_cases_stack_declares_native_resources() -> None:
         for statement in lex_role_statements
     )
     bot_intents = template["Resources"]["HorizonVoiceAgentBot"]["Properties"]["BotLocales"][0]["Intents"]
-    assert {intent["Name"] for intent in bot_intents} == {"HorizonRequestIntent", "FallbackIntent"}
+    assert {intent["Name"] for intent in bot_intents} == {"QinConnectIntent", "FallbackIntent"}
     assert template["Outputs"]["NovaSonicModelId"]["Value"] == "NovaSonicModelId"
     assert template["Outputs"]["NovaSonicSpeechModelArn"]["Value"] == (
         "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${NovaSonicModelId}"
@@ -181,37 +193,47 @@ def test_connect_cases_stack_declares_native_resources() -> None:
     assert nova_voice["Type"] == "UpdateContactTextToSpeechVoice"
     assert nova_voice["Parameters"]["TextToSpeechVoice"] == "Matthew"
     assert nova_voice["Parameters"]["TextToSpeechEngine"] == "generative"
-    voice_check_success = next(
-        action for action in voice_content["Actions"] if action["Identifier"] == "horizon-voice-check-success"
+    q_session = next(
+        action for action in voice_content["Actions"] if action["Identifier"] == "horizon-create-q-session"
     )
-    assert voice_check_success["Transitions"]["Conditions"][0]["NextAction"] == "horizon-voice-check-knowledge-answer"
-    voice_knowledge_check = next(
-        action for action in voice_content["Actions"] if action["Identifier"] == "horizon-voice-check-knowledge-answer"
+    assert q_session["Type"] == "CreateWisdomSession"
+    assert q_session["Parameters"]["WisdomAssistantArn"] == "${ConnectAiAssistantArn}"
+    q_session_store = next(
+        action for action in voice_content["Actions"] if action["Identifier"] == "horizon-store-q-session"
     )
-    assert voice_knowledge_check["Parameters"]["ComparisonValue"] == "$.Lex.SessionAttributes.knowledgeDecision"
+    assert q_session_store["Type"] == "UpdateContactData"
+    assert q_session_store["Parameters"]["WisdomSessionArn"] == "$.Wisdom.SessionArn"
+    agent_return = next(
+        action for action in voice_content["Actions"] if action["Identifier"] == "horizon-agent-return"
+    )
+    assert agent_return["Parameters"]["ComparisonValue"] == "$.Lex.SessionAttributes.Tool"
+    assert {condition["Condition"]["Operands"][0] for condition in agent_return["Transitions"]["Conditions"]} >= {
+        "Complete",
+        "COMPLETE",
+        "Escalate",
+        "ESCALATE",
+        "CreateMaintenanceCase",
+        "CREATE_MAINTENANCE_CASE",
+    }
+    voice_case_create = next(
+        action for action in voice_content["Actions"] if action["Identifier"] == "horizon-case-create"
+    )
+    assert voice_case_create["Parameters"]["LambdaInvocationAttributes"]["caseAction"] == "create"
+    assert voice_case_create["Parameters"]["LambdaInvocationAttributes"]["caseDescription"] == (
+        "$.Lex.SessionAttributes.caseDescription"
+    )
     fallback_intent = next(
         intent
         for intent in template["Resources"]["HorizonVoiceAgentBot"]["Properties"]["BotLocales"][0]["Intents"]
         if intent["Name"] == "FallbackIntent"
     )
-    assert fallback_intent["FulfillmentCodeHook"] == {"Enabled": True, "IsActive": True}
-    bot_intent = next(
-        intent for intent in bot_intents if intent["Name"] == "HorizonRequestIntent"
+    assert "FulfillmentCodeHook" not in fallback_intent
+    q_intent = next(intent for intent in bot_intents if intent["Name"] == "QinConnectIntent")
+    assert q_intent["ParentIntentSignature"] == "AMAZON.QInConnectIntent"
+    assert q_intent["QInConnectIntentConfiguration"]["QInConnectAssistantConfiguration"]["AssistantArn"] == (
+        "ConnectAiAssistantArn"
     )
-    assert any(
-        utterance["Utterance"] == "My air conditioner is not working"
-        for utterance in bot_intent["SampleUtterances"]
-    )
-    assert {slot["Name"] for slot in bot_intent.get("Slots", [])} >= {
-        "CallbackNumberChoice",
-        "CallbackNumber",
-    }
-    assert all(slot.get("ValueElicitationSetting", {}).get("SlotConstraint") for slot in bot_intent.get("Slots", []))
-    assert {
-        slot["Name"]: slot["ValueElicitationSetting"]["SlotConstraint"]
-        for slot in bot_intent["Slots"]
-    } == {"CallbackNumberChoice": "Optional", "CallbackNumber": "Optional"}
-    assert all(slot.get("SlotTypeName") != "AMAZON.SearchQuery" for slot in bot_intent.get("Slots", []))
+    assert "CodeHookSpecification" not in template["Resources"]["HorizonVoiceAgentAlias"]["Properties"]["BotAliasLocaleSettings"][0]["BotAliasLocaleSetting"]
     text_flow = template["Resources"]["HorizonTextTestFlow"]
     assert text_flow["Type"] == "AWS::Connect::ContactFlow"
     text_content = json.loads(text_flow["Properties"]["Content"])
@@ -227,17 +249,18 @@ def test_connect_cases_stack_declares_native_resources() -> None:
     assert text_lex_action["Parameters"]["LexSessionAttributes"]["channel"] == "chat"
     assert text_lex_action["Parameters"]["LexSessionAttributes"]["phoneNumber"] == "+19195550122"
     assert text_lex_action["Parameters"]["LexSessionAttributes"]["callbackNumberChoice"] == "called_from"
-    text_check_success = next(
-        action for action in text_content["Actions"] if action["Identifier"] == "horizon-chat-check-success"
+    text_q_session = next(
+        action for action in text_content["Actions"] if action["Identifier"] == "horizon-chat-create-q-session"
     )
-    assert text_check_success["Type"] == "Compare"
-    assert text_check_success["Parameters"]["ComparisonValue"] == "$.Lex.DialogState"
-    assert text_check_success["Transitions"]["NextAction"] == "horizon-chat-check-escalation"
-    assert text_check_success["Transitions"]["Conditions"][0]["NextAction"] == "horizon-chat-check-knowledge-answer"
-    text_knowledge_check = next(
-        action for action in text_content["Actions"] if action["Identifier"] == "horizon-chat-check-knowledge-answer"
+    assert text_q_session["Type"] == "CreateWisdomSession"
+    text_agent_return = next(
+        action for action in text_content["Actions"] if action["Identifier"] == "horizon-chat-agent-return"
     )
-    assert text_knowledge_check["Parameters"]["ComparisonValue"] == "$.Lex.SessionAttributes.knowledgeDecision"
+    assert text_agent_return["Parameters"]["ComparisonValue"] == "$.Lex.SessionAttributes.Tool"
+    chat_case_create = next(
+        action for action in text_content["Actions"] if action["Identifier"] == "horizon-chat-case-create"
+    )
+    assert chat_case_create["Parameters"]["LambdaInvocationAttributes"]["caseAction"] == "create"
     assert any(action["Type"] == "InvokeLambdaFunction" for action in text_content["Actions"])
     assert any(action["Type"] == "TransferContactToQueue" for action in text_content["Actions"])
     environment = template["Resources"]["HorizonVoiceAgentFunction"]["Properties"]["Environment"]["Variables"]
@@ -330,15 +353,97 @@ def test_knowledge_session_state_and_llm_route_are_declared() -> None:
     prompt_policy = next(statement for statement in policy_statements if statement["Action"] == "bedrock:GetPrompt")
     assert prompt_policy["Resource"] == "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:prompt/*"
     assert {"dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem"} <= actions
-    request_intent = next(
+    q_intent = next(
         intent
         for intent in template["Resources"]["HorizonVoiceAgentBot"]["Properties"]["BotLocales"][0]["Intents"]
-        if intent["Name"] == "HorizonRequestIntent"
+        if intent["Name"] == "QinConnectIntent"
     )
-    assert request_intent["FulfillmentCodeHook"] == {"Enabled": True, "IsActive": True}
-    assert any(
-        utterance["Utterance"] == "Is my broken heater covered and can someone fix it"
-        for utterance in request_intent["SampleUtterances"]
+    assert q_intent["ParentIntentSignature"] == "AMAZON.QInConnectIntent"
+    assert "FulfillmentCodeHook" not in q_intent
+
+
+def test_connect_ai_stack_declares_native_agentic_self_service_boundary() -> None:
+    template = yaml.load(
+        (ROOT / "infrastructure/cloudformation/stacks/05-connect-ai.yaml").read_text(),
+        Loader=CloudFormationLoader,
+    )
+    resources = template["Resources"]
+    resource_types = {resource["Type"] for resource in resources.values()}
+    assert {
+        "AWS::Wisdom::AIPrompt",
+        "AWS::Wisdom::AIAgent",
+        "AWS::AppIntegrations::Application",
+        "AWS::Connect::IntegrationAssociation",
+        "AWS::Connect::SecurityProfile",
+        "AWS::Lambda::Function",
+        "AWS::IAM::Role",
+    } <= resource_types
+    assert template["Parameters"]["ConnectAiAssistantArn"]["Type"] == "String"
+    assert template["Parameters"]["ConnectMcpIntegrationIdentifier"]["Type"] == "String"
+    assert template["Parameters"]["AgentCoreGatewayId"]["Type"] == "String"
+    application = resources["HorizonAgentCoreMcpApplicationV2"]
+    assert application["Properties"]["ApplicationType"] == "MCP_SERVER"
+    assert application["Properties"]["Namespace"] == "AgentCoreGatewayId"
+    assert application["Properties"]["ApplicationSourceConfig"]["ExternalUrlConfig"]["AccessUrl"] == (
+        "AgentCoreGatewayUrl"
+    )
+    association_types = {
+        resource["Properties"]["IntegrationType"]
+        for resource in resources.values()
+        if resource["Type"] == "AWS::Connect::IntegrationAssociation"
+    }
+    assert association_types == {"APPLICATION"}
+    prompt = resources["HorizonVoiceOrchestrationPrompt"]["Properties"]
+    assert prompt["Type"] == "ORCHESTRATION"
+    assert prompt["ApiFormat"] == "MESSAGES"
+    prompt_text = prompt["TemplateConfiguration"]["TextFullAIPromptEditTemplateConfiguration"]["Text"]
+    assert "continuous conversation" in prompt_text
+    assert "What maintenance issue would you like help with today?" in prompt_text
+    assert "search_knowledge_base" in prompt_text
+    assert "CreateMaintenanceCase" in prompt_text
+    assert "explicit affirmative confirmation" in prompt_text
+    agent = resources["HorizonVoiceOrchestrationAgentV2"]["Properties"]
+    assert agent["Type"] == "ORCHESTRATION"
+    orchestration = agent["Configuration"]["OrchestrationAIAgentConfiguration"]
+    assert {tool["ToolType"] for tool in orchestration["ToolConfigurations"]} == {
+        "RETURN_TO_CONTROL",
+        "MODEL_CONTEXT_PROTOCOL",
+    }
+    mcp_tool = next(tool for tool in orchestration["ToolConfigurations"] if tool["ToolType"] == "MODEL_CONTEXT_PROTOCOL")
+    assert mcp_tool["ToolId"] == (
+        "gateway_${AgentCoreGatewayId}__horizonknowledgetools___search_knowledge_base"
+    )
+    case_tool = next(tool for tool in orchestration["ToolConfigurations"] if tool["ToolName"] == "CreateMaintenanceCase")
+    assert case_tool["ToolType"] == "RETURN_TO_CONTROL"
+    assert case_tool["ToolId"] == "CREATE_MAINTENANCE_CASE"
+    assert case_tool["InputSchema"]["required"] == ["caseDescription", "caseCategory", "caseSeverity"]
+    assert case_tool["InputSchema"]["properties"]["caseSeverity"]["enum"] == ["low", "normal", "high"]
+    security_profile = resources["HorizonVoiceMcpSecurityProfile"]["Properties"]
+    assert security_profile["Permissions"] == ["Wisdom.View"]
+    assert security_profile["Applications"] == [
+        {
+            "Namespace": "AgentCoreGatewayId",
+            "ApplicationPermissions": ["horizonknowledgetools___search_knowledge_base"],
+            "Type": "MCP",
+        }
+    ]
+    assert template["Outputs"]["ConnectAiAssistantArn"]["Value"] == "ConnectAiAssistantArn"
+    binding = resources["HorizonOrchestrationBinding"]
+    assert binding["Type"] == "Custom::ConnectOrchestrationBinding"
+    assert "HorizonVoiceOrchestrationAgentV2" in binding["DependsOn"]
+    security_binding = resources["HorizonVoiceSecurityProfileBinding"]
+    assert security_binding["Type"] == "Custom::ConnectAiSecurityProfileBinding"
+    assert "HorizonVoiceMcpSecurityProfile" in security_binding["DependsOn"]
+    assert resources["HorizonOrchestrationBindingFunction"]["Properties"]["Handler"] == "index.handler"
+    binding_actions = resources["HorizonOrchestrationBindingRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"][1]["Action"]
+    assert {"wisdom:GetAssistant", "wisdom:UpdateAssistantAIAgent"} <= set(binding_actions)
+    security_binding_actions = next(
+        statement["Action"]
+        for statement in resources["HorizonOrchestrationBindingRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
+        if "connect:AssociateSecurityProfiles" in statement["Action"]
+    )
+    assert {"connect:AssociateSecurityProfiles", "connect:DisassociateSecurityProfiles"} <= set(
+        security_binding_actions
     )
 
 
@@ -503,7 +608,7 @@ def test_agentcore_stack_separates_read_only_knowledge_and_maintenance_harnesses
         "bedrock-agentcore:ListEvents",
         "bedrock-agentcore:RetrieveMemoryRecords",
     } <= agent_memory_actions
-    knowledge_target = resources["HorizonAgentCoreKnowledgeGatewayTarget"]
+    knowledge_target = resources["HorizonAgentCoreKnowledgeConnectTarget"]
     assert knowledge_target["Type"] == "AWS::BedrockAgentCore::GatewayTarget"
     knowledge_tool = knowledge_target["Properties"]["TargetConfiguration"]["Mcp"]["Lambda"]["ToolSchema"]["InlinePayload"][0]
     assert knowledge_tool["Name"] == "search_knowledge_base"
@@ -523,7 +628,23 @@ def test_agentcore_stack_separates_read_only_knowledge_and_maintenance_harnesses
         "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:gateway/*",
     ]
     assert template["Outputs"]["KnowledgeHarnessArn"]["Value"] == "HorizonAgentCoreKnowledgeHarness.Arn"
-    assert template["Outputs"]["KnowledgeGatewayTargetId"]["Value"] == "HorizonAgentCoreKnowledgeGatewayTarget.TargetId"
+    assert template["Outputs"]["GatewayUrl"]["Value"] == "HorizonAgentCoreConnectGateway.GatewayUrl"
+    gateway = resources["HorizonAgentCoreConnectGateway"]["Properties"]
+    assert gateway["AuthorizerType"] == "CUSTOM_JWT"
+    assert gateway["ProtocolConfiguration"]["Mcp"]["SupportedVersions"] == [
+        "2025-03-26",
+        "2025-06-18",
+        "2025-11-25",
+    ]
+    assert gateway["AuthorizerConfiguration"]["CustomJWTAuthorizer"]["DiscoveryUrl"] == (
+        "https://${ConnectInstanceAlias}.my.connect.aws/.well-known/openid-configuration"
+    )
+    assert gateway["AuthorizerConfiguration"]["CustomJWTAuthorizer"]["AllowedAudience"] == [
+        "ConnectMcpIntegrationIdentifier"
+    ]
+    assert template["Parameters"]["ConnectInstanceAlias"]["Type"] == "String"
+    assert template["Parameters"]["ConnectMcpIntegrationIdentifier"]["Type"] == "String"
+    assert template["Outputs"]["KnowledgeGatewayTargetId"]["Value"] == "HorizonAgentCoreKnowledgeConnectTarget.TargetId"
     assert template["Outputs"]["KnowledgeAgentHarnessArn"]["Value"] == "HorizonAgentCoreKnowledgeAgentHarness.Arn"
     assert prompt_template["Outputs"]["MaintenanceTriagePromptArn"]["Value"] == "HorizonMaintenanceTriagePromptVersion"
     assert prompt_template["Outputs"]["KnowledgeIntakePromptArn"]["Value"] == "HorizonKnowledgeIntakePromptVersion"

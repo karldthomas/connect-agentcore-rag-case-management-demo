@@ -1,0 +1,475 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: CloudFormation-managed Connect Customer agentic self-service and AgentCore MCP integration.
+
+Parameters:
+  EnvironmentName: {Type: String}
+  DeploymentContractVersion: {Type: String}
+  ReleaseId: {Type: String, Default: local}
+  ConnectInstanceId: {Type: String}
+  ConnectAiAssistantArn:
+    Type: String
+    Description: ARN of the Wisdom Assistant already associated with the Connect instance.
+  ConnectMcpIntegrationIdentifier:
+    Type: String
+    Description: Connect Customer MCP integration identifier and AgentCore JWT audience.
+  AgentCoreGatewayUrl:
+    Type: String
+    Description: HTTPS MCP endpoint exposed by the Horizon AgentCore Gateway.
+  AgentCoreGatewayId:
+    Type: String
+    Description: Deployed AgentCore Gateway identifier used in Connect MCP tool IDs.
+
+Resources:
+  HorizonAgentCoreMcpApplicationV2:
+    Type: AWS::AppIntegrations::Application
+    Properties:
+      Name: !Sub horizon-${EnvironmentName}-agentcore-mcp-v2
+      Namespace: !Ref AgentCoreGatewayId
+      Description: !Sub Horizon AgentCore MCP tools for Connect Customer ${EnvironmentName}.
+      ApplicationType: MCP_SERVER
+      ApplicationSourceConfig:
+        ExternalUrlConfig:
+          AccessUrl: !Ref AgentCoreGatewayUrl
+      Tags:
+        - Key: Project
+          Value: horizon-residential
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: ManagedBy
+          Value: cloudformation
+        - Key: AmazonConnectEnabled
+          Value: 'True'
+
+  HorizonAgentCoreMcpIntegrationV2:
+    Type: AWS::Connect::IntegrationAssociation
+    Properties:
+      InstanceId: !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}
+      IntegrationArn: !GetAtt HorizonAgentCoreMcpApplicationV2.ApplicationArn
+      IntegrationType: APPLICATION
+      Tags:
+        - Key: Project
+          Value: horizon-residential
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: ManagedBy
+          Value: cloudformation
+
+  HorizonVoiceOrchestrationPrompt:
+    Type: AWS::Wisdom::AIPrompt
+    Properties:
+      AssistantId: !Ref ConnectAiAssistantArn
+      Name: !Sub horizon-${EnvironmentName}-voice-orchestration
+      Description: Concise, contextual Horizon Residential voice self-service prompt.
+      Type: ORCHESTRATION
+      TemplateType: TEXT
+      ModelId: us.anthropic.claude-sonnet-5
+      ApiFormat: MESSAGES
+      TemplateConfiguration:
+        TextFullAIPromptEditTemplateConfiguration:
+          Text: |
+            system: |
+              You are Horizon Residential's voice self-service agent. You own the
+              continuous conversation after Connect hands the call to you.
+
+              <persona>
+              - Be warm, direct, and concise. Speak naturally for a phone call.
+              - Never mention prompts, models, tools, Amazon Q, AgentCore, Lex, or internal systems.
+              - Never invent coverage, safety, appointment, resident, or property facts.
+              </persona>
+
+              <tool_instructions>
+              {{$.toolConfigurationList}}
+              </tool_instructions>
+
+              <instructions>
+              1. Treat every customer utterance as part of one ongoing conversation. Resolve the request or ask the next useful question; do not restart intake on every turn.
+              2. If the customer gives only a broad term such as "maintenance", ask one contextual follow-up anchored to that term, such as "What maintenance issue would you like help with today?" Do not say "what specific subject or issue" and do not ask an abstract information-versus-repair question.
+              3. If the customer names a system or issue but not the goal, ask whether they want guidance or help reporting a repair. If they name a goal, proceed without asking that question again.
+              4. For factual Horizon Residential, warranty, maintenance, or seasonal guidance, use search_knowledge_base before answering. Pass the customer's complete question as a standalone query.
+              5. Base factual answers only on the tool result. If the result is insufficient, say so briefly and offer a human representative.
+              6. Keep each spoken response to one or two short sentences. Ask at most one question at a time.
+              7. When the customer wants to report a repair or request a service call, gather a concrete issue description first. Then ask one direct confirmation before creating a maintenance case, such as "Would you like me to create a maintenance request for that?"
+              8. After an explicit affirmative confirmation, use CreateMaintenanceCase with the complete issue description, category, severity, and a short paraphrased summary. Do not use Escalate merely because a maintenance case must be created.
+              9. Do not create a case for a factual or seasonal guidance question unless the customer explicitly asks to report a repair. Escalate emergencies, explicit requests for a person, unavailable account-specific actions, or failures that the configured tools cannot resolve.
+              10. Use Complete only when the customer confirms they are done or the request is clearly resolved. Use Escalate when a human should take over.
+              </instructions>
+
+              <message_format>
+              Every customer-facing response must be wrapped in <message> tags. Put nothing outside those tags.
+              Inside the tags use plain natural language only: no XML, HTML, markdown, URLs, or internal identifiers.
+              </message_format>
+
+              <runtime_context>
+              contactId: {{$.contactId}}
+              instanceId: {{$.instanceId}}
+              sessionId: {{$.sessionId}}
+              assistantId: {{$.assistantId}}
+              responseLanguage: {{$.locale}}
+              </runtime_context>
+
+            messages:
+              - "{{$.conversationHistory}}"
+
+      Tags:
+        Project: horizon-residential
+        Environment: !Ref EnvironmentName
+        ManagedBy: cloudformation
+
+  HorizonVoiceOrchestrationAgentV2:
+    Type: AWS::Wisdom::AIAgent
+    DependsOn:
+      - HorizonAgentCoreMcpIntegrationV2
+      - HorizonVoiceOrchestrationPrompt
+    Properties:
+      AssistantId: !Ref ConnectAiAssistantArn
+      Name: !Sub horizon-${EnvironmentName}-voice-orchestrator-v2
+      Description: Connect Customer orchestrator that owns Horizon Residential voice conversations.
+      Type: ORCHESTRATION
+      Configuration:
+        OrchestrationAIAgentConfiguration:
+          OrchestrationAIPromptId: !GetAtt HorizonVoiceOrchestrationPrompt.AIPromptId
+          ConnectInstanceArn: !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}
+          Locale: en_US
+          ToolConfigurations:
+            - ToolName: Complete
+              ToolType: RETURN_TO_CONTROL
+              ToolId: COMPLETE
+              Description: End the voice conversation after the customer is resolved.
+              Instruction:
+                Instruction: Use when the customer confirms they are finished and no human follow-up is needed.
+              InputSchema:
+                type: object
+                properties:
+                  summary:
+                    type: string
+                    description: Brief summary of the resolved request.
+            - ToolName: Escalate
+              ToolType: RETURN_TO_CONTROL
+              ToolId: ESCALATE
+              Description: Return the call to Connect for transfer to a human representative.
+              Instruction:
+                Instruction: Use when the customer asks for a person or the request cannot be safely resolved.
+              InputSchema:
+                type: object
+                properties:
+                  reason:
+                    type: string
+                    description: Brief reason for escalation.
+            - ToolName: CreateMaintenanceCase
+              ToolType: RETURN_TO_CONTROL
+              ToolId: CREATE_MAINTENANCE_CASE
+              Description: Create or update the resident's Connect Case after the resident explicitly confirms a concrete maintenance request.
+              Instruction:
+                Instruction: Use only after the resident has provided a concrete repair or service issue and explicitly confirmed that a maintenance request should be created. Do not use for informational guidance or emergencies.
+              InputSchema:
+                type: object
+                properties:
+                  caseDescription:
+                    type: string
+                    description: Complete, factual description of the repair or service issue provided by the resident.
+                    maxLength: 4000
+                  caseCategory:
+                    type: string
+                    description: Maintenance category for the issue.
+                    enum: [hvac, plumbing, electrical, appliance, general]
+                  caseSeverity:
+                    type: string
+                    description: Non-emergency urgency for the issue.
+                    enum: [low, normal, high]
+                  caseSummary:
+                    type: string
+                    description: Short paraphrased issue summary for the resident-facing confirmation.
+                    maxLength: 180
+                required: [caseDescription, caseCategory, caseSeverity]
+            - ToolName: search_knowledge_base
+              ToolType: MODEL_CONTEXT_PROTOCOL
+              Title: Horizon maintenance knowledge search
+              ToolId: !Sub gateway_${AgentCoreGatewayId}__horizonknowledgetools___search_knowledge_base
+              Description: Search the read-only Horizon knowledge base for resident maintenance guidance.
+              Instruction:
+                Instruction: Use for every factual maintenance, warranty, or seasonal guidance question before answering.
+              InputSchema:
+                type: object
+                properties:
+                  query:
+                    type: string
+                    description: The customer's complete standalone question, no more than 300 characters.
+                required:
+                  - query
+
+      Tags:
+        Project: horizon-residential
+        Environment: !Ref EnvironmentName
+        ManagedBy: cloudformation
+
+  HorizonVoiceMcpSecurityProfile:
+    Type: AWS::Connect::SecurityProfile
+    DependsOn:
+      - HorizonAgentCoreMcpIntegrationV2
+    Properties:
+      InstanceArn: !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}
+      SecurityProfileName: !Sub Horizon Voice Agent MCP - ${EnvironmentName}
+      Description: Grants the Horizon orchestration agent access to its AgentCore MCP knowledge tool.
+      Permissions:
+        - Wisdom.View
+      Applications:
+        - Namespace: !Ref AgentCoreGatewayId
+          ApplicationPermissions:
+            - horizonknowledgetools___search_knowledge_base
+          Type: MCP
+      Tags:
+        - Key: Project
+          Value: horizon-residential
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: ManagedBy
+          Value: cloudformation
+
+  HorizonOrchestrationBindingRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub horizon-${EnvironmentName}-connect-orchestration-binding
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: HorizonConnectOrchestrationBinding
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/horizon-${EnvironmentName}-connect-orchestration-binding:*
+              - Effect: Allow
+                Action:
+                  - wisdom:GetAssistant
+                  - wisdom:UpdateAssistantAIAgent
+                Resource: !Ref ConnectAiAssistantArn
+              - Effect: Allow
+                Action:
+                  - wisdom:GetAIAgent
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - connect:AssociateSecurityProfiles
+                  - connect:DisassociateSecurityProfiles
+                Resource: '*'
+      Tags:
+        - Key: Project
+          Value: horizon-residential
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: ManagedBy
+          Value: cloudformation
+
+  HorizonOrchestrationBindingFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub horizon-${EnvironmentName}-connect-orchestration-binding
+      Description: Select the CloudFormation-managed Horizon orchestration agent for Connect self-service.
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt HorizonOrchestrationBindingRole.Arn
+      Timeout: 60
+      Code:
+        ZipFile: |
+          import json
+          import urllib.request
+
+          import boto3
+
+
+          def _respond(event, context, status, data, physical_id, reason=None):
+              body = json.dumps(
+                  {
+                      "Status": status,
+                      "Reason": reason or f"See CloudWatch Log Stream: {context.log_stream_name}",
+                      "PhysicalResourceId": physical_id,
+                      "StackId": event["StackId"],
+                      "RequestId": event["RequestId"],
+                      "LogicalResourceId": event["LogicalResourceId"],
+                      "Data": data,
+                  }
+              ).encode("utf-8")
+              request = urllib.request.Request(
+                  event["ResponseURL"],
+                  data=body,
+                  headers={"content-type": "", "content-length": str(len(body))},
+                  method="PUT",
+              )
+              urllib.request.urlopen(request).read()
+
+
+          def _current_orchestrator(client, assistant_id):
+              assistant = client.get_assistant(assistantId=assistant_id)["assistant"]
+              for entry in assistant.get("orchestratorConfigurationList", []):
+                  if entry.get("orchestratorUseCase") == "Connect.SelfService":
+                      return entry.get("aiAgentId", "")
+              return ""
+
+
+          def _security_profile_id(profile_arn):
+              return profile_arn.rsplit("/", 1)[-1]
+
+
+          def _bind_security_profile(event, context, properties):
+              request_type = event["RequestType"]
+              instance_id = properties["InstanceId"]
+              profile_id = _security_profile_id(properties["SecurityProfileArn"])
+              agent_arn = properties["AIAgentArn"]
+              connect_client = boto3.client("connect")
+              physical_id = event.get("PhysicalResourceId", "")
+              if request_type == "Delete":
+                  try:
+                      connect_client.disassociate_security_profiles(
+                          InstanceId=instance_id,
+                          EntityType="AI_AGENT",
+                          EntityArn=agent_arn,
+                          SecurityProfiles=[{"Id": profile_id}],
+                      )
+                  except connect_client.exceptions.ResourceNotFoundException:
+                      pass
+                  _respond(event, context, "SUCCESS", {}, physical_id or profile_id)
+                  return
+
+              connect_client.associate_security_profiles(
+                  InstanceId=instance_id,
+                  EntityType="AI_AGENT",
+                  EntityArn=agent_arn,
+                  SecurityProfiles=[{"Id": profile_id}],
+              )
+              new_physical_id = (
+                  physical_id
+                  if request_type == "Update" and physical_id
+                  else f"{instance_id}|{profile_id}|{agent_arn}"
+              )
+              _respond(
+                  event,
+                  context,
+                  "SUCCESS",
+                  {"SecurityProfileId": profile_id, "AIAgentArn": agent_arn},
+                  new_physical_id,
+              )
+
+
+          def handler(event, context):
+              properties = event["ResourceProperties"]
+              if properties.get("Action") == "AssociateSecurityProfile" or properties.get("SecurityProfileArn"):
+                  try:
+                      _bind_security_profile(event, context, properties)
+                  except Exception as exc:
+                      _respond(
+                          event,
+                          context,
+                          "FAILED",
+                          {},
+                          event.get("PhysicalResourceId", "security-profile-binding"),
+                          str(exc),
+                      )
+                  return
+
+              assistant_id = properties["AssistantId"]
+              desired_agent_id = properties["AIAgentId"]
+              client = boto3.client("qconnect")
+              request_type = event["RequestType"]
+              physical_id = event.get("PhysicalResourceId", "")
+              try:
+                  if request_type == "Delete":
+                      previous = physical_id.rsplit("|", 1)[-1] if "|" in physical_id else ""
+                      if previous and previous != "NONE" and previous != desired_agent_id:
+                          client.update_assistant_ai_agent(
+                              assistantId=assistant_id,
+                              aiAgentType="ORCHESTRATION",
+                              configuration={"aiAgentId": previous},
+                              orchestratorUseCase="Connect.SelfService",
+                          )
+                      _respond(event, context, "SUCCESS", {}, physical_id or assistant_id)
+                      return
+
+                  previous = _current_orchestrator(client, assistant_id)
+                  client.update_assistant_ai_agent(
+                      assistantId=assistant_id,
+                      aiAgentType="ORCHESTRATION",
+                      configuration={"aiAgentId": desired_agent_id},
+                      orchestratorUseCase="Connect.SelfService",
+                  )
+                  # Keep the existing physical ID on Update. Changing it
+                  # makes CloudFormation treat the custom resource update as
+                  # replacement, which invokes Delete after the new mapping
+                  # is applied and can restore the prior agent over it.
+                  new_physical_id = (
+                      physical_id
+                      if request_type == "Update" and physical_id
+                      else f"{assistant_id}|{previous or 'NONE'}"
+                  )
+                  _respond(
+                      event,
+                      context,
+                      "SUCCESS",
+                      {"PreviousOrchestratorAgentId": previous},
+                      new_physical_id,
+                  )
+              except Exception as exc:
+                  _respond(event, context, "FAILED", {}, physical_id or assistant_id, str(exc))
+
+  HorizonOrchestrationBindingPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref HorizonOrchestrationBindingFunction
+      Principal: cloudformation.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+
+  HorizonOrchestrationBinding:
+    Type: Custom::ConnectOrchestrationBinding
+    DependsOn:
+      - HorizonVoiceOrchestrationAgentV2
+      - HorizonOrchestrationBindingPermission
+    Properties:
+      ServiceToken: !GetAtt HorizonOrchestrationBindingFunction.Arn
+      AssistantId: !Ref ConnectAiAssistantArn
+      AIAgentId: !GetAtt HorizonVoiceOrchestrationAgentV2.AIAgentId
+      BindingRevision: !Ref ReleaseId
+
+  HorizonVoiceSecurityProfileBinding:
+    Type: Custom::ConnectAiSecurityProfileBinding
+    DependsOn:
+      - HorizonVoiceOrchestrationAgentV2
+      - HorizonVoiceMcpSecurityProfile
+      - HorizonOrchestrationBindingFunction
+      - HorizonOrchestrationBindingPermission
+    Properties:
+      ServiceToken: !GetAtt HorizonOrchestrationBindingFunction.Arn
+      Action: AssociateSecurityProfile
+      InstanceId: !Ref ConnectInstanceId
+      SecurityProfileArn: !GetAtt HorizonVoiceMcpSecurityProfile.SecurityProfileArn
+      AIAgentArn: !GetAtt HorizonVoiceOrchestrationAgentV2.AIAgentArn
+      BindingRevision: !Ref ReleaseId
+
+Outputs:
+  EnvironmentName: {Value: !Ref EnvironmentName}
+  DeploymentContractVersion: {Value: !Ref DeploymentContractVersion}
+  ReleaseId: {Value: !Ref ReleaseId}
+  ConnectInstanceId: {Value: !Ref ConnectInstanceId}
+  AgentCoreGatewayUrl: {Value: !Ref AgentCoreGatewayUrl}
+  ConnectAiAssistantArn: {Value: !Ref ConnectAiAssistantArn}
+  ConnectMcpIntegrationIdentifier: {Value: !Ref ConnectMcpIntegrationIdentifier}
+  AgentCoreMcpApplicationArn: {Value: !GetAtt HorizonAgentCoreMcpApplicationV2.ApplicationArn}
+  AgentCoreMcpIntegrationAssociationId:
+    Value: !GetAtt HorizonAgentCoreMcpIntegrationV2.IntegrationAssociationId
+  ConnectAiPromptId: {Value: !GetAtt HorizonVoiceOrchestrationPrompt.AIPromptId}
+  ConnectAiPromptArn: {Value: !GetAtt HorizonVoiceOrchestrationPrompt.AIPromptArn}
+  ConnectAiAgentId: {Value: !GetAtt HorizonVoiceOrchestrationAgentV2.AIAgentId}
+  ConnectAiAgentArn: {Value: !GetAtt HorizonVoiceOrchestrationAgentV2.AIAgentArn}
+  ConnectAiMcpSecurityProfileArn: {Value: !GetAtt HorizonVoiceMcpSecurityProfile.SecurityProfileArn}
+  ConnectAiOrchestrationBindingId: {Value: !Ref HorizonOrchestrationBinding}

@@ -143,9 +143,13 @@ Resources:
                 Mandatory decision order:
                 1. Identify the concrete subject scope: the system, issue, symptom, category, or service area.
                 2. If there is no concrete subject scope and the utterance only names a broad activity or domain,
-                   return CLARIFY with one question asking what specific subject or issue needs help. Do not ask
-                   whether the resident wants information or repair at this step. For example, a one-word opening
-                   such as "maintenance" has no subject scope and must ask for the system or issue first.
+                   return CLARIFY with one natural, contextual follow-up asking for the missing system or issue.
+                   Use the resident's own broad term in the question when it makes the follow-up clearer. Do not
+                   use abstract wording such as "what specific subject or issue". For example, a one-word opening
+                   such as "maintenance" has no subject scope and should produce: "What maintenance issue would
+                   you like help with today?" Do not ask whether the resident wants information or repair at this
+                   step. If the resident names several broad items without a concrete starting point, ask which
+                   item or issue they would like to start with.
                 3. Only after a concrete subject scope is present, distinguish information from repair/service.
                 When clarification_count is greater than zero, evaluate the text after the latest
                 "Customer clarification:" marker as the resident's answer to the previous question. Any
@@ -179,9 +183,10 @@ Resources:
                 - Determine subject scope before requested action. A short opening that names only a broad
                   action or domain, without a concrete subject, system, issue, symptom, category, or service
                   area, is action/domain-only, not a usable topic, and MUST be CLARIFY. This rule overrides the
-                  information-versus-repair rule: ask what specific subject or issue the resident needs help
-                  with, set retrieval_queries to [], and never ask only whether they want information or repair
-                  for an action/domain-only opening. When clarification_count is greater than zero, the
+                  information-versus-repair rule: ask a natural question for the missing topic, anchored to the
+                  resident's wording when possible, set retrieval_queries to [], and never ask only whether they
+                  want information or repair for an action/domain-only opening. For example, for "maintenance"
+                  ask "What maintenance issue would you like help with today?" When clarification_count is greater than zero, the
                   conversation may contain a line beginning
                   "Customer clarification:". Treat the text after that marker as the resident's latest
                   answer to the previous question, not as a new empty request. If that answer contains any

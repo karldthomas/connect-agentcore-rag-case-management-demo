@@ -9,6 +9,12 @@ Parameters:
   ConnectInstanceId: {Type: String, Default: ''}
   ConnectPhoneNumberId: {Type: String, Default: ''}
   ConnectPhoneNumber: {Type: String, Default: ''}
+  ConnectInstanceAlias:
+    Type: String
+    Description: Amazon Connect instance alias used for the Connect Customer OIDC discovery URL.
+  ConnectMcpIntegrationIdentifier:
+    Type: String
+    Description: Connect Customer MCP integration identifier and JWT audience.
   FoundationModelId:
     Type: String
     Default: amazon.nova-lite-v1:0
@@ -97,7 +103,7 @@ Resources:
                   - bedrock-agentcore:ListEvents
                 Resource:
                   - !GetAtt HorizonAgentCoreMemory.MemoryArn
-                  - !GetAtt HorizonAgentCoreGateway.GatewayArn
+                  - !GetAtt HorizonAgentCoreConnectGateway.GatewayArn
               - Effect: Allow
                 Action:
                   - logs:CreateLogGroup
@@ -180,7 +186,7 @@ Resources:
                   - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${FoundationModelId}
               - Effect: Allow
                 Action: bedrock-agentcore:InvokeGateway
-                Resource: !GetAtt HorizonAgentCoreGateway.GatewayArn
+                Resource: !GetAtt HorizonAgentCoreConnectGateway.GatewayArn
               - Effect: Allow
                 Action:
                   - bedrock-agentcore:CreateEvent
@@ -234,15 +240,26 @@ Resources:
         - Key: Environment
           Value: !Ref EnvironmentName
 
-  HorizonAgentCoreGateway:
+  HorizonAgentCoreConnectGateway:
     Type: AWS::BedrockAgentCore::Gateway
     DependsOn: HorizonAgentCorePolicyEngine
     Properties:
-      Name: !Sub horizon-${EnvironmentName}-property-tools
+      Name: !Sub horizon-${EnvironmentName}-connect-tools
       Description: Bounded, authorization-aware Horizon property-system tools.
       RoleArn: !GetAtt HorizonAgentCoreGatewayRole.Arn
       ProtocolType: MCP
-      AuthorizerType: AWS_IAM
+      ProtocolConfiguration:
+        Mcp:
+          SupportedVersions:
+            - '2025-03-26'
+            - '2025-06-18'
+            - '2025-11-25'
+      AuthorizerType: CUSTOM_JWT
+      AuthorizerConfiguration:
+        CustomJWTAuthorizer:
+          DiscoveryUrl: !Sub https://${ConnectInstanceAlias}.my.connect.aws/.well-known/openid-configuration
+          AllowedAudience:
+            - !Ref ConnectMcpIntegrationIdentifier
       PolicyEngineConfiguration:
         Arn: !GetAtt HorizonAgentCorePolicyEngine.PolicyEngineArn
         Mode: ENFORCE
@@ -274,13 +291,13 @@ Resources:
                 ],
                 resource == AgentCore::Gateway::"${GatewayArn}"
               );
-            - GatewayArn: !GetAtt HorizonAgentCoreGateway.GatewayArn
+            - GatewayArn: !GetAtt HorizonAgentCoreConnectGateway.GatewayArn
 
-  HorizonAgentCoreGatewayTarget:
+  HorizonAgentCoreConnectTarget:
     Type: AWS::BedrockAgentCore::GatewayTarget
     DependsOn: HorizonAgentCoreTargetInvokePermission
     Properties:
-      GatewayIdentifier: !Ref HorizonAgentCoreGateway
+      GatewayIdentifier: !Ref HorizonAgentCoreConnectGateway
       Name: horizon-property-tools
       Description: Horizon synthetic property-system tools; managed by CloudFormation.
       ProtocolType: MCP
@@ -332,11 +349,11 @@ Resources:
       CredentialProviderConfigurations:
         - CredentialProviderType: GATEWAY_IAM_ROLE
 
-  HorizonAgentCoreKnowledgeGatewayTarget:
+  HorizonAgentCoreKnowledgeConnectTarget:
     Type: AWS::BedrockAgentCore::GatewayTarget
     DependsOn: HorizonAgentCoreTargetInvokePermission
     Properties:
-      GatewayIdentifier: !Ref HorizonAgentCoreGateway
+      GatewayIdentifier: !Ref HorizonAgentCoreConnectGateway
       Name: horizonknowledgetools
       Description: Read-only synthetic Knowledge Base retrieval for the Horizon true agent.
       ProtocolType: MCP
@@ -379,7 +396,7 @@ Resources:
 
   HorizonAgentCoreHarness:
     Type: AWS::BedrockAgentCore::Harness
-    DependsOn: HorizonAgentCoreGatewayTarget
+    DependsOn: HorizonAgentCoreConnectTarget
     Properties:
       HarnessName: !Sub horizon_${EnvironmentName}_maintenance_harness
       ExecutionRoleArn: !GetAtt HorizonAgentCoreHarnessRole.Arn
@@ -405,7 +422,7 @@ Resources:
           Name: horizon-property-tools
           Config:
             AgentCoreGateway:
-              GatewayArn: !GetAtt HorizonAgentCoreGateway.GatewayArn
+              GatewayArn: !GetAtt HorizonAgentCoreConnectGateway.GatewayArn
               OutboundAuth:
                 AwsIam: {}
       AllowedTools: ['@horizon-property-tools']
@@ -468,7 +485,7 @@ Resources:
 
   HorizonAgentCoreKnowledgeAgentHarness:
     Type: AWS::BedrockAgentCore::Harness
-    DependsOn: HorizonAgentCoreKnowledgeGatewayTarget
+    DependsOn: HorizonAgentCoreKnowledgeConnectTarget
     Properties:
       HarnessName: !Sub horizon_${EnvironmentName}_knowledge_agent
       ExecutionRoleArn: !GetAtt HorizonAgentCoreKnowledgeAgentHarnessRole.Arn
@@ -494,7 +511,7 @@ Resources:
           Name: horizonkb
           Config:
             AgentCoreGateway:
-              GatewayArn: !GetAtt HorizonAgentCoreGateway.GatewayArn
+              GatewayArn: !GetAtt HorizonAgentCoreConnectGateway.GatewayArn
               OutboundAuth:
                 AwsIam: {}
       AllowedTools: ['@horizonkb/horizonknowledgetools___search_knowledge_base']
@@ -523,10 +540,13 @@ Outputs:
   ConnectInstanceId: {Value: !Ref ConnectInstanceId}
   ConnectPhoneNumberId: {Value: !Ref ConnectPhoneNumberId}
   ConnectPhoneNumber: {Value: !Ref ConnectPhoneNumber}
-  GatewayId: {Value: !Ref HorizonAgentCoreGateway}
-  GatewayArn: {Value: !GetAtt HorizonAgentCoreGateway.GatewayArn}
-  GatewayTargetId: {Value: !GetAtt HorizonAgentCoreGatewayTarget.TargetId}
-  KnowledgeGatewayTargetId: {Value: !GetAtt HorizonAgentCoreKnowledgeGatewayTarget.TargetId}
+  GatewayId: {Value: !Ref HorizonAgentCoreConnectGateway}
+  GatewayArn: {Value: !GetAtt HorizonAgentCoreConnectGateway.GatewayArn}
+  GatewayUrl: {Value: !GetAtt HorizonAgentCoreConnectGateway.GatewayUrl}
+  ConnectInstanceAlias: {Value: !Ref ConnectInstanceAlias}
+  ConnectMcpIntegrationIdentifier: {Value: !Ref ConnectMcpIntegrationIdentifier}
+  GatewayTargetId: {Value: !GetAtt HorizonAgentCoreConnectTarget.TargetId}
+  KnowledgeGatewayTargetId: {Value: !GetAtt HorizonAgentCoreKnowledgeConnectTarget.TargetId}
   GatewayTargetFunctionArn: {Value: !GetAtt HorizonAgentCoreTargetFunction.Arn}
   HarnessId: {Value: !GetAtt HorizonAgentCoreHarness.HarnessId}
   HarnessArn: {Value: !GetAtt HorizonAgentCoreHarness.Arn}

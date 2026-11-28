@@ -15,6 +15,7 @@ def test_manifest_is_acyclic_and_preserves_connect_dependencies() -> None:
     assert ordered.index("01-state") < ordered.index("05-prompts")
     assert ordered.index("05-prompts") < ordered.index("06-connect-config")
     assert ordered.index("05-agentcore") < ordered.index("06-connect-config")
+    assert ordered.index("05-agentcore") < ordered.index("05-connect-ai") < ordered.index("06-connect-config")
     assert manifest.selected(start_stack="06-connect-config") == (
         "06-connect-config",
         "07-workflow",
