@@ -84,6 +84,22 @@ def _run_tests(args: argparse.Namespace, env: dict[str, str]) -> None:
     _run([sys.executable, "-m", "pytest", "-q"], env=env)
 
 
+def _run_prompt_checks(args: argparse.Namespace, env: dict[str, str]) -> None:
+    if args.skip_tests:
+        return
+    _run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "tests/unit/test_cloudformation_assets.py",
+            "tests/deployment/test_manifest.py",
+        ],
+        env=env,
+    )
+
+
 def _validate_templates(manifest: Manifest, selected: tuple[str, ...], env: dict[str, str]) -> None:
     for stack_id in selected:
         template = manifest.stack(stack_id).template
@@ -94,7 +110,14 @@ def _validate_templates(manifest: Manifest, selected: tuple[str, ...], env: dict
 
 def deploy_all(args: argparse.Namespace) -> dict[str, Any]:
     manifest = load_manifest(args.manifest)
-    selected = manifest.selected(args.stack, args.start_stack)
+    prompts_only = bool(getattr(args, "prompts_only", False))
+    if prompts_only and (args.stack or args.start_stack):
+        raise ValueError("--prompts-only cannot be combined with --stack or --from")
+    selected = (
+        ("05-prompts",)
+        if prompts_only
+        else manifest.selected(args.stack, args.start_stack)
+    )
     env = os.environ.copy()
     env.update({"AWS_REGION": args.region, "AWS_DEFAULT_REGION": args.region})
     if args.profile:
@@ -124,8 +147,11 @@ def deploy_all(args: argparse.Namespace) -> dict[str, Any]:
             "PhoneNumberPrefix": args.phone_number_prefix,
         }
     )
-    _run_tests(args, env)
-    _build_web(args, env)
+    if prompts_only:
+        _run_prompt_checks(args, env)
+    else:
+        _run_tests(args, env)
+        _build_web(args, env)
     _validate_templates(manifest, selected, env)
     if args.plan:
         print(
@@ -172,6 +198,22 @@ def deploy_all(args: argparse.Namespace) -> dict[str, Any]:
             knowledge_base_id = str(context.get("CF_OUT_KnowledgeBaseId") or "").strip()
             if knowledge_base_id:
                 parameters["KnowledgeBaseId"] = knowledge_base_id
+        if stack_id == "05-prompts":
+            parameter_sources = {
+                "AppConfigApplicationId": ("CF_OUT_AppConfigApplicationId",),
+                "AppConfigEnvironmentId": ("CF_OUT_AppConfigEnvironmentId",),
+            }
+            for parameter_name, context_keys in parameter_sources.items():
+                value = next(
+                    (
+                        str(context.get(key) or "").strip()
+                        for key in context_keys
+                        if str(context.get(key) or "").strip()
+                    ),
+                    "",
+                )
+                if value:
+                    parameters[parameter_name] = value
         if stack_id == "06-connect-config":
             parameters.update(
                 {
@@ -192,6 +234,7 @@ def deploy_all(args: argparse.Namespace) -> dict[str, Any]:
                 "AppConfigApplicationId": ("CF_OUT_AppConfigApplicationId",),
                 "AppConfigEnvironmentId": ("CF_OUT_AppConfigEnvironmentId",),
                 "KnowledgeAgentConfigProfileId": ("CF_OUT_KnowledgeAgentConfigProfileId",),
+                "PromptConfigPath": ("CF_OUT_PromptConfigPath",),
                 "MaintenanceTriagePromptArn": ("CF_OUT_MaintenanceTriagePromptArn",),
                 "KnowledgeIntakePromptArn": ("CF_OUT_KnowledgeIntakePromptArn",),
                 "KnowledgeSynthesisPromptArn": ("CF_OUT_KnowledgeSynthesisPromptArn",),
@@ -237,6 +280,7 @@ def deploy_all(args: argparse.Namespace) -> dict[str, Any]:
             profile=args.profile,
             parameters=parameters,
             resolve_s3=args.resolve_s3,
+            use_container=getattr(args, "sam_use_container", True),
         )
         stack_name = manifest.stack_name(args.environment, stack_id, args.release_id)
         for key, value in _outputs(cloudformation, stack_name).items():
@@ -288,6 +332,7 @@ def deploy_all(args: argparse.Namespace) -> dict[str, Any]:
                     profile=args.profile,
                     parameters=callback_parameters,
                     resolve_s3=args.resolve_s3,
+                    use_container=getattr(args, "sam_use_container", True),
                 )
                 for key, value in _outputs(cloudformation, stack_name).items():
                     context[f"CF_OUT_{key}"] = value
@@ -324,6 +369,20 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--skip-tests", action="store_true")
     parser.add_argument("--skip-web", action="store_true")
+    parser.add_argument(
+        "--prompts-only",
+        action="store_true",
+        help=(
+            "Deploy the independent Bedrock prompt stack and refresh only the Connect runtime configuration; "
+            "skip the web build and run focused deployment-contract checks."
+        ),
+    )
+    parser.add_argument(
+        "--sam-use-container",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Build SAM functions in Docker containers (default: enabled).",
+    )
     parser.add_argument("--plan", action="store_true")
     return parser
 
@@ -331,7 +390,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = _build_parser()
     args = parser.parse_args()
-    if not args.connect_instance_id:
+    if not args.connect_instance_id and not args.prompts_only:
         parser.error("--connect-instance-id or CONNECT_INSTANCE_ID is required")
     deploy_all(args)
     return 0

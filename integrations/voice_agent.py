@@ -39,9 +39,11 @@ from integrations.knowledge_agent import (
     KnowledgeResponse,
     build_default_orchestrator,
     compact_spoken_response,
+    parse_case_confirmation,
 )
 from integrations.property_api import PropertyApiClient, PropertyApiError
 from integrations.prompt_management import BedrockManagedPromptRenderer
+from integrations.runtime_config import resolve_conversation_mode, resolve_prompt_arns
 
 LOGGER = logging.getLogger(__name__)
 LOGGER.setLevel(logging.INFO)
@@ -61,6 +63,8 @@ ACTIVE_WORK_ORDER_STATUSES = {"open", "pending", "scheduled", "in_progress"}
 MIN_SCOPE_CONFIDENCE = 0.70
 CASE_SEARCH_RETRY_DELAYS_SECONDS = (0.5, 1.0, 2.0)
 REQUEST_INTENT_NAME = "HorizonRequestIntent"
+KNOWLEDGE_FOLLOW_UP_PROMPT = "Do you have anything else I can help you with?"
+KNOWLEDGE_FOLLOW_UP_REPROMPT = "Please say yes if you have another question, or no if you are done."
 SCHEDULED_SERVICE_TERMS = (
     "technician",
     "service call",
@@ -73,6 +77,7 @@ SCHEDULED_SERVICE_TERMS = (
     "arrival",
 )
 _KNOWLEDGE_ORCHESTRATOR: KnowledgeOrchestrator | None = None
+_KNOWLEDGE_PROMPT_SIGNATURE: tuple[str, ...] | None = None
 _MAINTENANCE_PROMPT_RENDERER: BedrockManagedPromptRenderer | None = None
 
 
@@ -339,14 +344,15 @@ def _knowledge_configured() -> bool:
     bounded_harness = _env("HORIZON_KNOWLEDGE_AGENTCORE_HARNESS_ARN") or _env(
         "HORIZON_AGENTCORE_HARNESS_ARN"
     )
+    prompt_arns = resolve_prompt_arns()
     bounded_configured = bool(
         bounded_harness
-        and _env("HORIZON_KNOWLEDGE_INTAKE_PROMPT_ARN")
-        and _env("HORIZON_KNOWLEDGE_SYNTHESIS_PROMPT_ARN")
+        and prompt_arns.get("knowledge_intake")
+        and prompt_arns.get("knowledge_synthesis")
     )
     agent_configured = bool(
         _env("HORIZON_KNOWLEDGE_AGENTCORE_AGENT_HARNESS_ARN")
-        and _env("HORIZON_KNOWLEDGE_AGENT_PROMPT_ARN")
+        and prompt_arns.get("knowledge_agent")
     )
     return bool(_env("HORIZON_KNOWLEDGE_BASE_ID") and (bounded_configured or agent_configured))
 
@@ -357,9 +363,19 @@ def _is_scheduled_service_question(text: str) -> bool:
 
 
 def _knowledge_orchestrator() -> KnowledgeOrchestrator:
-    global _KNOWLEDGE_ORCHESTRATOR
-    if _KNOWLEDGE_ORCHESTRATOR is None:
-        _KNOWLEDGE_ORCHESTRATOR = build_default_orchestrator()
+    global _KNOWLEDGE_ORCHESTRATOR, _KNOWLEDGE_PROMPT_SIGNATURE
+    # Keep test doubles and explicitly injected adapters intact. Production
+    # instances are the concrete orchestrator and can be refreshed when the
+    # AppConfig prompt pointer changes.
+    if _KNOWLEDGE_ORCHESTRATOR is not None and not isinstance(
+        _KNOWLEDGE_ORCHESTRATOR, KnowledgeOrchestrator
+    ):
+        return _KNOWLEDGE_ORCHESTRATOR
+    prompt_arns = resolve_prompt_arns()
+    signature = tuple(prompt_arns.get(key, "") for key in sorted(prompt_arns))
+    if _KNOWLEDGE_ORCHESTRATOR is None or signature != _KNOWLEDGE_PROMPT_SIGNATURE:
+        _KNOWLEDGE_ORCHESTRATOR = build_default_orchestrator(prompt_arns)
+        _KNOWLEDGE_PROMPT_SIGNATURE = signature
     return _KNOWLEDGE_ORCHESTRATOR
 
 
@@ -390,6 +406,22 @@ def _should_route_knowledge(event: dict[str, Any]) -> bool:
 
 def _knowledge_question(event: dict[str, Any]) -> str:
     return _event_user_text(event)[:2000]
+
+
+def _parse_knowledge_follow_up(value: str) -> bool | None:
+    normalized = " ".join(str(value or "").casefold().split()).strip(" .!?\t\n")
+    parsed = parse_case_confirmation(normalized)
+    if parsed is not None:
+        return parsed
+    if normalized in {"that's all", "that is all", "nothing else", "no more", "i'm done", "im done", "all set"}:
+        return False
+    if normalized.startswith("no") and any(phrase in normalized for phrase in ("all", "nothing", "more", "done")):
+        return False
+    if normalized in {"another question", "something else", "i have another question", "yes i do"}:
+        return True
+    if normalized.startswith("yes") and any(phrase in normalized for phrase in ("another", "something else")):
+        return True
+    return None
 
 
 def _maintenance_case_offer_if_clear(
@@ -960,7 +992,9 @@ def _agentcore_maintenance_review(
         else "The caller does not have an active scheduled service call. "
     )
     try:
-        prompt_arn = _env("HORIZON_MAINTENANCE_TRIAGE_PROMPT_ARN")
+        prompt_arn = resolve_prompt_arns().get("maintenance_triage") or _env(
+            "HORIZON_MAINTENANCE_TRIAGE_PROMPT_ARN"
+        )
         if not prompt_arn:
             LOGGER.error("managed maintenance triage prompt is not configured")
             return _empty_review()
@@ -1086,6 +1120,14 @@ def _lex_elicit_slot_response(
 def _connect_preflight(event: dict[str, Any]) -> dict[str, str]:
     """Return a flat Connect Lambda response for returning-caller routing."""
 
+    conversation_mode = resolve_conversation_mode()
+
+    def response(**attributes: str) -> dict[str, str]:
+        return {
+            "conversationMode": conversation_mode,
+            **attributes,
+        }
+
     details = event.get("Details") if isinstance(event, dict) else {}
     details = details if isinstance(details, dict) else {}
     contact_data = details.get("ContactData")
@@ -1095,47 +1137,56 @@ def _connect_preflight(event: dict[str, Any]) -> dict[str, str]:
     parameters = details.get("Parameters")
     parameters = parameters if isinstance(parameters, dict) else {}
     phone = _normalize_phone(str(endpoint.get("Address") or parameters.get("phoneNumber") or ""))
+    if conversation_mode == "connect_nova_sonic":
+        # The Nova Sonic flow owns resident/case tool calls. Avoid a blocking
+        # Cases lookup here so selecting the streaming transport is cheap.
+        return response(
+            hasScheduledService="false",
+            returningCallerPrompted="false",
+            scheduledFor="",
+            scheduledMessage="",
+        )
     if not phone:
-        return {
-            "hasScheduledService": "false",
-            "returningCallerPrompted": "false",
-            "scheduledFor": "",
-            "scheduledMessage": "",
-        }
+        return response(
+            hasScheduledService="false",
+            returningCallerPrompted="false",
+            scheduledFor="",
+            scheduledMessage="",
+        )
     try:
         resident, used_demo_fallback = _resident_context(phone)
         if used_demo_fallback:
-            return {
-                "hasScheduledService": "false",
-                "returningCallerPrompted": "false",
-                "scheduledFor": "",
-                "scheduledMessage": "",
-            }
+            return response(
+                hasScheduledService="false",
+                returningCallerPrompted="false",
+                scheduledFor="",
+                scheduledMessage="",
+            )
         work_order = _active_work_order(
             str(resident.get("resident_id") or ""),
             boto3.client("connectcases"),
         )
         if not work_order:
-            return {
-                "hasScheduledService": "false",
-                "returningCallerPrompted": "false",
-                "scheduledFor": "",
-                "scheduledMessage": "",
-            }
-        return {
-            "hasScheduledService": "true",
-            "returningCallerPrompted": "true",
-            "scheduledFor": _scheduled_service_time(work_order),
-            "scheduledMessage": _scheduled_service_message(work_order),
-        }
+            return response(
+                hasScheduledService="false",
+                returningCallerPrompted="false",
+                scheduledFor="",
+                scheduledMessage="",
+            )
+        return response(
+            hasScheduledService="true",
+            returningCallerPrompted="true",
+            scheduledFor=_scheduled_service_time(work_order),
+            scheduledMessage=_scheduled_service_message(work_order),
+        )
     except Exception:  # pragma: no cover - routing should fall through to normal intake.
         LOGGER.exception("returning caller preflight failed")
-        return {
-            "hasScheduledService": "false",
-            "returningCallerPrompted": "false",
-            "scheduledFor": "",
-            "scheduledMessage": "",
-        }
+        return response(
+            hasScheduledService="false",
+            returningCallerPrompted="false",
+            scheduledFor="",
+            scheduledMessage="",
+        )
 
 
 def _lex_response(
@@ -1422,6 +1473,7 @@ def _knowledge_lex_response(event: dict[str, Any], response: KnowledgeResponse) 
     attributes = {
         "knowledgeDecision": response.decision,
         "knowledgeEvidenceIds": ",".join(response.evidence_ids)[:500],
+        "knowledgeFollowUpPending": "false",
     }
     message = response.message
     if response.case_confirmation_required and CASE_OFFER_PROMPT in message:
@@ -1437,7 +1489,10 @@ def _knowledge_lex_response(event: dict[str, Any], response: KnowledgeResponse) 
     if response.decision == "ESCALATE":
         attributes["escalateToCsr"] = "true"
         return _lex_response(event, state="Failed", message=message, attributes=attributes)
-    return _lex_response(event, state="Fulfilled", message=message, attributes=attributes)
+    attributes["knowledgeFollowUpPending"] = "true"
+    if KNOWLEDGE_FOLLOW_UP_PROMPT.casefold() not in message.casefold():
+        message = f"{message} {KNOWLEDGE_FOLLOW_UP_PROMPT}".strip()
+    return _lex_elicit_intent_response(event, message=message, attributes=attributes)
 
 
 def _knowledge_fulfill(
@@ -1449,6 +1504,28 @@ def _knowledge_fulfill(
     question = _knowledge_question(event)
     if not question:
         raise KnowledgeAgentError("the knowledge question was empty")
+    session_attributes = _session_attributes(event)
+    if session_attributes.get("knowledgeFollowUpPending", "").casefold() == "true":
+        follow_up = _parse_knowledge_follow_up(question)
+        if follow_up is False:
+            return _lex_response(
+                event,
+                state="Fulfilled",
+                message="Thanks for calling Horizon Residential. Goodbye.",
+                attributes={
+                    "knowledgeFollowUpPending": "false",
+                    "knowledgeDecision": "ANSWER",
+                },
+            )
+        if follow_up is True:
+            return _lex_elicit_intent_response(
+                event,
+                message="What else can I help you with?",
+                attributes={
+                    "knowledgeFollowUpPending": "false",
+                    "knowledgeDecision": "",
+                },
+            )
     try:
         response = _knowledge_orchestrator().handle(_request_id(event), question)
     except KnowledgeAgentError:

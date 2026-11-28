@@ -38,7 +38,7 @@ Resources:
     Properties:
       ApplicationId: !Ref HorizonAppConfigApplication
       Name: knowledge-agent
-      Description: Feature flags for the Horizon knowledge decision path.
+      Description: Feature flags for Horizon conversation and knowledge routing.
       LocationUri: hosted
       Type: AWS.AppConfig.FeatureFlags
       Validators:
@@ -51,21 +51,33 @@ Resources:
                 "version": {"enum": ["1"]},
                 "flags": {
                   "type": "object",
-                  "required": ["horizon_knowledge_true_agent"],
+                  "required": ["horizon_knowledge_true_agent", "horizon_conversation_mode"],
                   "properties": {
-                    "horizon_knowledge_true_agent": {"type": "object"}
+                    "horizon_knowledge_true_agent": {"type": "object"},
+                    "horizon_conversation_mode": {"type": "object"}
                   },
                   "additionalProperties": true
                 },
                 "values": {
                   "type": "object",
-                  "required": ["horizon_knowledge_true_agent"],
+                  "required": ["horizon_knowledge_true_agent", "horizon_conversation_mode"],
                   "properties": {
                     "horizon_knowledge_true_agent": {
                       "type": "object",
                       "required": ["enabled"],
                       "properties": {
                         "enabled": {"type": "boolean"},
+                        "_createdAt": {"type": "string"},
+                        "_updatedAt": {"type": "string"}
+                      },
+                      "additionalProperties": false
+                    },
+                    "horizon_conversation_mode": {
+                      "type": "object",
+                      "required": ["enabled", "mode"],
+                      "properties": {
+                        "enabled": {"type": "boolean"},
+                        "mode": {"enum": ["lex_bounded", "lex_agent", "connect_nova_sonic"]},
                         "_createdAt": {"type": "string"},
                         "_updatedAt": {"type": "string"}
                       },
@@ -96,11 +108,28 @@ Resources:
             "horizon_knowledge_true_agent": {
               "name": "Horizon knowledge true agent",
               "description": "Enable the bounded, read-only, multi-step knowledge agent."
+            },
+            "horizon_conversation_mode": {
+              "name": "Horizon conversation implementation",
+              "description": "Select the Lex bounded, Lex AgentCore, or Connect/Nova Sonic implementation.",
+              "attributes": {
+                "mode": {
+                  "description": "Conversation implementation selected at contact entry.",
+                  "constraints": {
+                    "type": "string",
+                    "enum": ["lex_bounded", "lex_agent", "connect_nova_sonic"]
+                  }
+                }
+              }
             }
           },
           "values": {
             "horizon_knowledge_true_agent": {
               "enabled": false
+            },
+            "horizon_conversation_mode": {
+              "enabled": true,
+              "mode": "connect_nova_sonic"
             }
           },
           "version": "1"

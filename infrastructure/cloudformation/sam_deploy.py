@@ -9,6 +9,16 @@ import tempfile
 from pathlib import Path
 
 
+def _provided_parameters(parameters: dict[str, str]) -> dict[str, str]:
+    """Return only parameter overrides with values accepted by SAM CLI."""
+
+    return {
+        key: value
+        for key, value in parameters.items()
+        if value is not None and str(value).strip()
+    }
+
+
 def _run(command: list[str], *, region: str, profile: str | None, cwd: Path | None = None) -> None:
     env = os.environ.copy()
     env["AWS_REGION"] = region
@@ -28,6 +38,7 @@ def deploy(
     profile: str | None,
     parameters: dict[str, str],
     resolve_s3: bool = False,
+    use_container: bool = True,
 ) -> None:
     is_sam = "Transform:" in template.read_text(encoding="utf-8")
     deploy_template = template
@@ -42,7 +53,6 @@ def deploy(
         build_command = [
             "sam",
             "build",
-            "--use-container",
             "--template-file",
             str(template),
             "--build-dir",
@@ -51,6 +61,8 @@ def deploy(
             str(cache_dir),
             "--cached",
         ]
+        if use_container:
+            build_command.insert(2, "--use-container")
         _run(build_command, region=region, profile=profile, cwd=root)
         deploy_template = build_dir / "template.yaml"
         if not deploy_template.is_file():
@@ -80,8 +92,9 @@ def deploy(
         command.append("--resolve-s3")
     elif is_sam:
         command.append("--resolve-image-repos")
-    if parameters:
+    parameter_overrides = _provided_parameters(parameters)
+    if parameter_overrides:
         command.extend(["--parameter-overrides"])
-        command.extend(f"{key}={value}" for key, value in sorted(parameters.items()))
+        command.extend(f"{key}={value}" for key, value in sorted(parameter_overrides.items()))
     _run(command, region=region, profile=profile, cwd=root)
 

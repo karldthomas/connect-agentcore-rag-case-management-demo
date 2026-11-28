@@ -19,6 +19,13 @@ python3 -m pytest -q
   --connect-instance-id "$CONNECT_INSTANCE_ID"
 ~~~
 
+The `06-connect-config` CloudFormation stack owns the inbound contact flow and
+configures both pieces of the `connect_nova_sonic` path: the Nova-compatible
+`Set voice` action and the Lex `en_US` locale's native
+`UnifiedSpeechSettings`. The stack defaults to the active
+`amazon.nova-2-5-sonic` Bedrock foundation model, so no manual Connect
+Customer bot edit is required after deployment.
+
 Use --stack or --from only for a targeted retry after checking the saved
 deployment context and dependency outputs. Do not deploy, claim phone numbers,
 or remove resources without an explicit request and the required AWS inputs.

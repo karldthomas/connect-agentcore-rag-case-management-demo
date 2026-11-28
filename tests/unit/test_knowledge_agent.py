@@ -241,7 +241,12 @@ def test_true_agent_uses_read_only_search_tool_and_returns_grounded_evidence() -
     class FakePromptRenderer:
         def render(self, prompt_arn: str, variables: dict[str, str]) -> str:
             assert prompt_arn.endswith("knowledge-agent:1")
-            assert variables == {"customer_message": "How should I protect my AC in winter?", "clarification_count": "0"}
+            assert variables == {
+                "customer_message": "How should I protect my AC in winter?",
+                "clarification_count": "0",
+                "conversation_stage": "initial",
+                "retrieved_evidence": "NO_PRIOR_RETRIEVED_EVIDENCE",
+            }
             return "managed-true-agent-prompt"
 
     class FakeAgentCore:
@@ -331,6 +336,63 @@ def test_true_agent_uses_read_only_search_tool_and_returns_grounded_evidence() -
     assert client.calls[0]["maxIterations"] == 6
     assert client.calls[0]["maxTokens"] == 4096
     assert client.calls[0]["actorId"] == "horizon-knowledge-agent"
+
+
+def test_true_agent_post_rag_synthesis_does_not_search_again() -> None:
+    candidate = _candidate("kb-post-rag-synthesis")
+
+    class FakePromptRenderer:
+        def render(self, prompt_arn: str, variables: dict[str, str]) -> str:
+            assert prompt_arn.endswith("knowledge-agent:1")
+            assert variables["conversation_stage"] == "post_rag_clarification"
+            assert candidate.text in variables["retrieved_evidence"]
+            return "managed-post-rag-agent-prompt"
+
+    class FakeAgentCore:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def invoke_harness(self, **kwargs):
+            self.calls.append(kwargs)
+            return {
+                "stream": iter(
+                    [
+                        {
+                            "contentBlockDelta": {
+                                "delta": {
+                                    "text": (
+                                        '{"route":"FAQ","decision":"ANSWER",'
+                                        '"response":"The prior evidence supports this answer.",'
+                                        f'"evidence_ids":["{candidate.evidence_id}"]}}'
+                                    )
+                                }
+                            }
+                        }
+                    ]
+                )
+            }
+
+    client = FakeAgentCore()
+    engine = AgentCoreKnowledgeAgentDecisionEngine(
+        "arn:aws:bedrock-agentcore:us-east-1:123456789012:harness/knowledge-agent",
+        agent_prompt_arn="arn:aws:bedrock:us-east-1:123456789012:prompt/knowledge-agent:1",
+        prompt_renderer=FakePromptRenderer(),
+        client=client,
+    )
+
+    decision = engine.decide_from_evidence(
+        "Original request\nCustomer clarification: focus on the prior evidence",
+        [candidate],
+        clarification_count=1,
+        route="FAQ",
+        retrieval_queries=("prior query",),
+    )
+
+    assert decision.decision == "ANSWER"
+    assert decision.evidence_ids == (candidate.evidence_id,)
+    assert decision.retrieval_queries == ("prior query",)
+    assert decision.retrieved_evidence == (candidate,)
+    assert client.calls[0]["maxIterations"] == 1
 
 
 def test_true_agent_mode_preserves_case_confirmation_without_local_rag() -> None:
@@ -509,6 +571,49 @@ def test_intake_reconsiders_an_initial_clarification_with_the_llm() -> None:
     assert decision.retrieval_queries == ("safe HVAC checks", "HVAC repair coverage")
     assert len(client.calls) == 2
     assert "Reconsider the classification" in client.calls[1]["messages"][0]["content"][0]["text"]
+
+
+def test_intake_reconsiders_a_non_empty_follow_up_as_topic_context() -> None:
+    class FakePromptRenderer:
+        def render(self, prompt_arn: str, variables: dict[str, str]) -> str:
+            return "managed-intake-prompt"
+
+    class FakeAgentCore:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def invoke_harness(self, **kwargs):
+            self.calls.append(kwargs)
+            if len(self.calls) == 1:
+                output = (
+                    '{"route":"CLARIFY","sufficient":false,'
+                    '"clarification_question":"What would you like to know?",'
+                    '"retrieval_queries":[]}'
+                )
+            else:
+                output = (
+                    '{"route":"FAQ","sufficient":true,'
+                    '"normalized_request":"General guidance for the supplied topic",'
+                    '"retrieval_queries":["general guidance for the supplied topic"]}'
+                )
+            return {"stream": iter([{"contentBlockDelta": {"delta": {"text": output}}}])}
+
+    client = FakeAgentCore()
+    engine = AgentCoreKnowledgeDecisionEngine(
+        "arn:aws:bedrock-agentcore: harness",
+        intake_prompt_arn="arn:aws:bedrock:us-east-1:123456789012:prompt/intake:1",
+        synthesis_prompt_arn="arn:aws:bedrock:us-east-1:123456789012:prompt/synthesis:1",
+        prompt_renderer=FakePromptRenderer(),
+        client=client,
+    )
+
+    decision = engine.decide_intake("maintenance\nCustomer clarification: heating systems", clarification_count=1)
+
+    assert decision.route == "FAQ"
+    assert decision.sufficient is True
+    assert decision.retrieval_queries == ("general guidance for the supplied topic",)
+    assert len(client.calls) == 2
+    assert "non-empty follow-up" in client.calls[1]["messages"][0]["content"][0]["text"]
 
 
 def test_overlap_answers_then_offers_case_and_yes_returns_write_action() -> None:
@@ -757,12 +862,18 @@ def test_second_clarification_escalates_and_clears_state() -> None:
                 sufficient=False,
                 clarification_question="What is the symptom?",
             ),
+            KnowledgeIntakeDecision(
+                route="CLARIFY",
+                sufficient=False,
+                clarification_question="What is the symptom?",
+            ),
         ],
     )
     store = InMemoryKnowledgeSessionStore()
     orchestrator = KnowledgeOrchestrator(_FakeRetriever([candidate]), engine, store)
     orchestrator.handle("session-4", "Is it covered?")
-    response = orchestrator.handle("session-4", "The heater")
+    orchestrator.handle("session-4", "The heater")
+    response = orchestrator.handle("session-4", "It is not heating")
 
     assert response.decision == "ESCALATE"
     assert store.get("session-4") is None
@@ -778,10 +889,7 @@ def test_short_maintenance_clarifies_without_rag() -> None:
                 route="CLARIFY",
                 sufficient=False,
                 missing_information=("topic", "request type"),
-                clarification_question=(
-                    "Please tell me a little more about what you need help with. "
-                    "Are you looking for information, or do you need to report a problem for repair?"
-                ),
+                clarification_question="What system, issue, or maintenance topic do you need help with?",
             )
         ],
     )
@@ -790,10 +898,209 @@ def test_short_maintenance_clarifies_without_rag() -> None:
     )
 
     assert response.decision == "CLARIFY"
-    assert "information" in response.message
+    assert response.message == "What system, issue, or maintenance topic do you need help with?"
     assert retriever.questions == []
-    assert engine.intake_calls == []
+    assert engine.intake_calls == [("maintenance", 0)]
     assert engine.calls == []
+
+
+def test_punctuated_short_maintenance_clarifies_without_rag() -> None:
+    candidate = _candidate()
+    retriever = _FakeRetriever([candidate])
+    engine = _SequenceEngine(
+        [],
+        intakes=[
+            KnowledgeIntakeDecision(
+                route="CLARIFY",
+                sufficient=False,
+                clarification_question="What system, issue, or maintenance topic do you need help with?",
+            )
+        ],
+    )
+
+    response = KnowledgeOrchestrator(retriever, engine, InMemoryKnowledgeSessionStore()).handle(
+        "session-short-punctuated", "Maintenance."
+    )
+
+    assert response.decision == "CLARIFY"
+    assert response.message == "What system, issue, or maintenance topic do you need help with?"
+    assert retriever.questions == []
+    assert engine.intake_calls == [("Maintenance.", 0)]
+    assert engine.calls == []
+
+
+def test_model_clarifies_a_broad_request_before_rag() -> None:
+    candidate = _candidate()
+    retriever = _FakeRetriever([candidate])
+    engine = _SequenceEngine(
+        [],
+        intakes=[
+            KnowledgeIntakeDecision(
+                route="CLARIFY",
+                sufficient=False,
+                clarification_question="Which topic should I help with first?",
+            )
+        ],
+    )
+    orchestrator = KnowledgeOrchestrator(retriever, engine, InMemoryKnowledgeSessionStore())
+
+    response = orchestrator.handle(
+        "session-broad-equipment",
+        "Give me maintenance for five types of equipment.",
+    )
+
+    assert response.decision == "CLARIFY"
+    assert response.message == "Which topic should I help with first?"
+    assert retriever.questions == []
+    assert engine.intake_calls == [("Give me maintenance for five types of equipment.", 0)]
+    assert engine.calls == []
+
+
+def test_topic_follow_up_after_clarification_can_route_to_faq() -> None:
+    candidate = _candidate()
+    retriever = _FakeRetriever([candidate])
+    engine = _SequenceEngine(
+        [
+            KnowledgeDecision(
+                decision="ANSWER",
+                response="Here is general guidance for that topic.",
+                evidence_ids=(candidate.evidence_id,),
+            )
+        ],
+        intakes=[
+            KnowledgeIntakeDecision(
+                route="CLARIFY",
+                sufficient=False,
+                clarification_question="What system, issue, or maintenance topic do you need help with?",
+            ),
+            KnowledgeIntakeDecision(
+                route="FAQ",
+                sufficient=True,
+                retrieval_queries=("general maintenance guidance for the resident's topic",),
+            ),
+        ],
+    )
+    orchestrator = KnowledgeOrchestrator(retriever, engine, InMemoryKnowledgeSessionStore())
+
+    first = orchestrator.handle("session-topic-follow-up", "maintenance")
+    second = orchestrator.handle("session-topic-follow-up", "heating systems")
+
+    assert first.decision == "CLARIFY"
+    assert second.decision == "ANSWER"
+    assert retriever.questions == ["general maintenance guidance for the resident's topic"]
+    assert engine.intake_calls == [("maintenance", 0), ("maintenance\nCustomer clarification: heating systems", 1)]
+    assert engine.calls == [("maintenance\nCustomer clarification: heating systems", 1)]
+
+
+def test_post_rag_clarification_answers_from_snapshot_without_new_intake_or_retrieval() -> None:
+    candidate = _candidate()
+    retriever = _FakeRetriever([candidate])
+    engine = _SequenceEngine(
+        [
+            KnowledgeDecision(
+                decision="CLARIFY",
+                clarification_question="Which part of the prior guidance should I explain?",
+                evidence_ids=(candidate.evidence_id,),
+                route="FAQ",
+                retrieved_evidence=(candidate,),
+            ),
+            KnowledgeDecision(
+                decision="ANSWER",
+                response="The prior guidance says the system may be eligible for maintenance review.",
+                evidence_ids=(candidate.evidence_id,),
+                route="FAQ",
+            ),
+        ],
+        intakes=[
+            KnowledgeIntakeDecision(
+                route="FAQ",
+                sufficient=True,
+                retrieval_queries=("general system maintenance guidance",),
+            )
+        ],
+    )
+    store = InMemoryKnowledgeSessionStore()
+    orchestrator = KnowledgeOrchestrator(retriever, engine, store)
+
+    first = orchestrator.handle("session-post-rag", "Tell me about maintaining this system.")
+    state = store.get("session-post-rag")
+    second = orchestrator.handle("session-post-rag", "Focus on eligibility.")
+
+    assert first.decision == "CLARIFY"
+    assert state is not None
+    assert state.post_rag_clarification_pending is True
+    assert state.retrieved_evidence[0]["evidence_id"] == candidate.evidence_id
+    assert second.decision == "ANSWER"
+    assert retriever.questions == ["general system maintenance guidance"]
+    assert engine.intake_calls == [("Tell me about maintaining this system.", 0)]
+    assert engine.calls == [
+        ("Tell me about maintaining this system.", 0),
+        ("Tell me about maintaining this system.\nCustomer clarification: Focus on eligibility.", 1),
+    ]
+    assert store.get("session-post-rag") is None
+
+
+def test_post_rag_agent_clarification_uses_agent_synthesis_without_retrieval() -> None:
+    candidate = _candidate("kb-post-rag-agent")
+
+    class FakeAgent:
+        def __init__(self) -> None:
+            self.initial_calls: list[tuple[str, int]] = []
+            self.post_rag_calls: list[tuple[str, int, list[str]]] = []
+
+        def decide(self, question: str, *, clarification_count: int, runtime_session_id: str = ""):
+            self.initial_calls.append((question, clarification_count))
+            return KnowledgeDecision(
+                decision="CLARIFY",
+                clarification_question="Which part should I explain?",
+                evidence_ids=(candidate.evidence_id,),
+                route="FAQ",
+                retrieved_evidence=(candidate,),
+            )
+
+        def decide_from_evidence(
+            self,
+            question: str,
+            candidates: list[KnowledgeCandidate],
+            *,
+            clarification_count: int,
+            route: str,
+            retrieval_queries: tuple[str, ...],
+            runtime_session_id: str = "",
+        ):
+            self.post_rag_calls.append((question, clarification_count, [item.text for item in candidates]))
+            return KnowledgeDecision(
+                decision="ANSWER",
+                response="The answer is supported by the prior evidence.",
+                evidence_ids=(candidate.evidence_id,),
+                route=route,
+                retrieval_queries=retrieval_queries,
+            )
+
+    retriever = _FakeRetriever([candidate])
+    agent = FakeAgent()
+    orchestrator = KnowledgeOrchestrator(
+        retriever,
+        _SequenceEngine([]),
+        InMemoryKnowledgeSessionStore(),
+        agent_engine=agent,
+        mode_resolver=lambda: "agent",
+    )
+
+    first = orchestrator.handle("session-post-rag-agent", "Tell me about this system.")
+    second = orchestrator.handle("session-post-rag-agent", "Focus on the prior answer.")
+
+    assert first.decision == "CLARIFY"
+    assert second.decision == "ANSWER"
+    assert retriever.questions == []
+    assert agent.initial_calls == [("Tell me about this system.", 0)]
+    assert agent.post_rag_calls == [
+        (
+            "Tell me about this system.\nCustomer clarification: Focus on the prior answer.",
+            1,
+            [candidate.text],
+        )
+    ]
 
 
 def test_compound_overlap_decomposes_into_multiple_rag_requests() -> None:

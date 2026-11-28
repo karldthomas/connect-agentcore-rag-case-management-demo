@@ -47,6 +47,23 @@ def test_horizon_flow_asset_is_valid_connect_flow() -> None:
         "MessageParticipant",
         "ConnectParticipantWithLexBot",
         "DisconnectParticipant",
+        "UpdateContactRecordingAndAnalyticsBehavior",
+    }
+    assert payload["StartAction"] == "horizon-recording-analytics"
+    recording = next(action for action in payload["Actions"] if action["Identifier"] == "horizon-recording-analytics")
+    assert recording["Parameters"]["VoiceBehavior"]["VoiceRecordingBehavior"] == {
+        "RecordedParticipants": ["Agent", "Customer"],
+        "IVRRecordingBehavior": "Enabled",
+    }
+    assert recording["Parameters"]["VoiceBehavior"]["VoiceAnalyticsBehavior"] == {
+        "Enabled": "True",
+        "AnalyticsLanguage": "en-US",
+        "AnalyticsModes": ["PostContact", "AutomatedInteraction"],
+        "ConversationalAnalyticsRedactionConfiguration": {
+            "Enabled": "True",
+            "RedactionResults": "RedactedOnly",
+            "RedactionMaskMode": "PII",
+        },
     }
     lex_action = next(action for action in payload["Actions"] if action["Type"] == "ConnectParticipantWithLexBot")
     assert lex_action["Parameters"]["LexSessionAttributes"]["phoneNumber"] == "$.CustomerEndpoint.Address"
@@ -56,6 +73,19 @@ def test_horizon_flow_asset_is_valid_connect_flow() -> None:
     assert check_success["Transitions"]["NextAction"] == "horizon-voice-check-escalation"
     assert check_success["Transitions"]["Conditions"][0]["Condition"]["Operands"] == ["Fulfilled"]
     assert any(action["Type"] == "InvokeLambdaFunction" for action in payload["Actions"])
+    selector = next(
+        action for action in payload["Actions"] if action["Identifier"] == "horizon-select-conversation-mode"
+    )
+    assert selector["Parameters"]["ComparisonValue"] == "$.External.conversationMode"
+    nova_voice = next(
+        action for action in payload["Actions"] if action["Identifier"] == "horizon-nova-sonic-voice"
+    )
+    assert nova_voice["Type"] == "UpdateContactTextToSpeechVoice"
+    assert nova_voice["Parameters"] == {
+        "TextToSpeechVoice": "Matthew",
+        "TextToSpeechEngine": "generative",
+        "TextToSpeechStyle": "None",
+    }
     assert any(action["Type"] == "TransferContactToQueue" for action in payload["Actions"])
 
 
@@ -106,13 +136,51 @@ def test_connect_cases_stack_declares_native_resources() -> None:
     )
     assert template["Resources"]["HorizonVoiceAgentLambdaIntegration"]["Properties"]["IntegrationType"] == "LAMBDA_FUNCTION"
     assert template["Resources"]["HorizonVoiceAgentBot"]["Properties"]["AutoBuildBotLocales"] is True
-    voice_settings = template["Resources"]["HorizonVoiceAgentBot"]["Properties"]["BotLocales"][0]["VoiceSettings"]
-    assert voice_settings == {"Engine": "generative", "VoiceId": "Danielle"}
+    bot_locale = template["Resources"]["HorizonVoiceAgentBot"]["Properties"]["BotLocales"][0]
+    assert "VoiceSettings" not in bot_locale
+    unified_speech = bot_locale["UnifiedSpeechSettings"]["SpeechFoundationModel"]
+    assert unified_speech["ModelArn"] == (
+        "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${NovaSonicModelId}"
+    )
+    assert unified_speech["VoiceId"] == "Matthew"
+    lex_role_statements = [
+        statement
+        for policy in template["Resources"]["HorizonLexBotRole"]["Properties"]["Policies"]
+        for statement in policy["PolicyDocument"]["Statement"]
+    ]
+    assert any(
+        statement.get("Action") == "bedrock:InvokeModel"
+        and statement.get("Resource")
+        == "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${NovaSonicModelId}"
+        for statement in lex_role_statements
+    )
     bot_intents = template["Resources"]["HorizonVoiceAgentBot"]["Properties"]["BotLocales"][0]["Intents"]
     assert {intent["Name"] for intent in bot_intents} == {"HorizonRequestIntent", "FallbackIntent"}
+    assert template["Outputs"]["NovaSonicModelId"]["Value"] == "NovaSonicModelId"
+    assert template["Outputs"]["NovaSonicSpeechModelArn"]["Value"] == (
+        "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${NovaSonicModelId}"
+    )
     voice_content = json.loads(template["Resources"]["HorizonInboundFlow"]["Properties"]["Content"])
-    assert voice_content["StartAction"] == "horizon-returning-caller-check"
-    assert all(action["Type"] != "UpdateContactRecordingBehavior" for action in voice_content["Actions"])
+    assert voice_content["StartAction"] == "horizon-recording-analytics"
+    recording = next(
+        action for action in voice_content["Actions"] if action["Identifier"] == "horizon-recording-analytics"
+    )
+    assert recording["Type"] == "UpdateContactRecordingAndAnalyticsBehavior"
+    assert recording["Parameters"]["VoiceBehavior"]["VoiceRecordingBehavior"]["IVRRecordingBehavior"] == "Enabled"
+    assert recording["Parameters"]["VoiceBehavior"]["VoiceAnalyticsBehavior"]["AnalyticsModes"] == [
+        "PostContact",
+        "AutomatedInteraction",
+    ]
+    mode_selector = next(
+        action for action in voice_content["Actions"] if action["Identifier"] == "horizon-select-conversation-mode"
+    )
+    assert mode_selector["Parameters"]["ComparisonValue"] == "$.External.conversationMode"
+    nova_voice = next(
+        action for action in voice_content["Actions"] if action["Identifier"] == "horizon-nova-sonic-voice"
+    )
+    assert nova_voice["Type"] == "UpdateContactTextToSpeechVoice"
+    assert nova_voice["Parameters"]["TextToSpeechVoice"] == "Matthew"
+    assert nova_voice["Parameters"]["TextToSpeechEngine"] == "generative"
     voice_check_success = next(
         action for action in voice_content["Actions"] if action["Identifier"] == "horizon-voice-check-success"
     )
@@ -206,7 +274,16 @@ def test_knowledge_session_state_and_llm_route_are_declared() -> None:
     hosted_content = json.loads(
         appconfig_resources["HorizonKnowledgeAgentConfigVersion"]["Properties"]["Content"]
     )
+    mode_attribute = hosted_content["flags"]["horizon_conversation_mode"]["attributes"]["mode"]
+    assert mode_attribute["constraints"] == {
+        "type": "string",
+        "enum": ["lex_bounded", "lex_agent", "connect_nova_sonic"],
+    }
     assert hosted_content["values"]["horizon_knowledge_true_agent"]["enabled"] is False
+    assert hosted_content["values"]["horizon_conversation_mode"] == {
+        "enabled": True,
+        "mode": "connect_nova_sonic",
+    }
     assert appconfig_resources["HorizonKnowledgeAgentConfigDeployment"]["Type"] == "AWS::AppConfig::Deployment"
     assert state_template["Outputs"]["AppConfigApplicationId"]["Value"] == "HorizonAppConfigApplication"
     assert state_template["Outputs"]["KnowledgeAgentConfigPath"]["Value"].startswith("/applications/")
@@ -221,7 +298,10 @@ def test_knowledge_session_state_and_llm_route_are_declared() -> None:
     assert environment["HORIZON_KNOWLEDGE_SESSION_TABLE_NAME"] == "KnowledgeSessionTableName"
     assert environment["HORIZON_KNOWLEDGE_AGENTCORE_AGENT_HARNESS_ARN"] == "KnowledgeAgentCoreAgentHarnessArn"
     assert environment["HORIZON_KNOWLEDGE_AGENT_MODE"] == "bounded"
+    assert environment["HORIZON_CONVERSATION_MODE"] == "connect_nova_sonic"
     assert "HORIZON_KNOWLEDGE_AGENT_APPCONFIG_PATH" in environment
+    assert "HORIZON_CONVERSATION_MODE_APPCONFIG_PATH" in environment
+    assert environment["HORIZON_PROMPT_APPCONFIG_PATH"] == "PromptConfigPath"
     assert environment["AWS_APPCONFIG_EXTENSION_PREFETCH_LIST"] == [
         "HasKnowledgeAgentAppConfig",
         "${AppConfigApplicationId}:${AppConfigEnvironmentId}:${KnowledgeAgentConfigProfileId}",
@@ -247,6 +327,8 @@ def test_knowledge_session_state_and_llm_route_are_declared() -> None:
     assert "bedrock:Retrieve" in actions
     assert {"appconfig:StartConfigurationSession", "appconfig:GetLatestConfiguration"} <= actions
     assert "bedrock:GetPrompt" in actions
+    prompt_policy = next(statement for statement in policy_statements if statement["Action"] == "bedrock:GetPrompt")
+    assert prompt_policy["Resource"] == "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:prompt/*"
     assert {"dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem"} <= actions
     request_intent = next(
         intent
@@ -313,25 +395,56 @@ def test_agentcore_stack_separates_read_only_knowledge_and_maintenance_harnesses
         (ROOT / "infrastructure/cloudformation/stacks/05-agentcore.yaml").read_text(),
         Loader=CloudFormationLoader,
     )
+    prompt_template = yaml.load(
+        (ROOT / "infrastructure/cloudformation/stacks/05-prompts.yaml").read_text(),
+        Loader=CloudFormationLoader,
+    )
     assert template["Parameters"]["FoundationModelId"]["Default"] == "amazon.nova-lite-v1:0"
     assert template["Parameters"]["KnowledgeBaseId"]["Default"] == ""
     resources = template["Resources"]
     resource_types = {resource["Type"] for resource in resources.values()}
-    assert resource_types >= {"AWS::Bedrock::Prompt", "AWS::Bedrock::PromptVersion"}
+    assert "AWS::Bedrock::Prompt" not in resource_types
+    assert "AWS::Bedrock::PromptVersion" not in resource_types
+    prompt_resources = prompt_template["Resources"]
+    assert prompt_template["Parameters"]["FoundationModelId"]["Default"] == "amazon.nova-lite-v1:0"
+    assert prompt_resources["HorizonPromptConfigProfile"]["Type"] == "AWS::AppConfig::ConfigurationProfile"
+    assert prompt_resources["HorizonPromptConfigProfile"]["Properties"]["Type"] == "AWS.Freeform"
+    assert prompt_resources["HorizonPromptConfigDeployment"]["Type"] == "AWS::AppConfig::Deployment"
+    assert {resource["Type"] for resource in prompt_resources.values()} >= {
+        "AWS::Bedrock::Prompt",
+        "AWS::Bedrock::PromptVersion",
+    }
     for prompt_name, version_name in (
         ("HorizonMaintenanceTriagePrompt", "HorizonMaintenanceTriagePromptVersion"),
         ("HorizonKnowledgeIntakePrompt", "HorizonKnowledgeIntakePromptVersion"),
         ("HorizonKnowledgeSynthesisPrompt", "HorizonKnowledgeSynthesisPromptVersion"),
         ("HorizonKnowledgeAgentPrompt", "HorizonKnowledgeAgentPromptVersion"),
     ):
-        assert resources[prompt_name]["Properties"]["DefaultVariant"] == "Default"
-        assert resources[prompt_name]["Properties"]["Variants"][0]["TemplateType"] == "TEXT"
-        assert resources[version_name]["Properties"]["PromptArn"] == f"{prompt_name}.Arn"
-    intake_prompt = resources["HorizonKnowledgeIntakePrompt"]["Properties"]["Variants"][0]["TemplateConfiguration"]["Text"]["Text"]
-    assert "How do I keep my air conditioning in good shape?" in intake_prompt
+        assert prompt_resources[prompt_name]["Properties"]["DefaultVariant"] == "Default"
+        assert prompt_resources[prompt_name]["Properties"]["Variants"][0]["TemplateType"] == "TEXT"
+        assert prompt_resources[version_name]["Properties"]["PromptArn"] == f"{prompt_name}.Arn"
+    intake_prompt = prompt_resources["HorizonKnowledgeIntakePrompt"]["Properties"]["Variants"][0]["TemplateConfiguration"]["Text"]["Text"]
+    assert "air conditioning" not in intake_prompt
     assert "multipart question" in intake_prompt
     assert "Inspect every clause" in intake_prompt
     assert "do not by themselves authorize a Case offer" in intake_prompt
+    assert "usable topic, category, system, symptom, or service area" in intake_prompt
+    assert "multiple unspecified items or categories" in intake_prompt
+    assert "names only a broad" in intake_prompt
+    assert "MUST be CLARIFY" in intake_prompt
+    assert "This rule overrides the" in intake_prompt
+    assert "If and only if a concrete subject is present" in intake_prompt
+    assert "Mandatory decision order" in intake_prompt
+    assert "a one-word opening" in intake_prompt
+    assert "Any" in intake_prompt
+    assert "topic, category, system, symptom, or service area in that answer" in intake_prompt
+    synthesis_prompt = prompt_resources["HorizonKnowledgeSynthesisPrompt"]["Properties"]["Variants"][0]["TemplateConfiguration"]["Text"]["Text"]
+    assert "conversation stage is {{conversation_stage}}" in synthesis_prompt
+    assert "return CLARIFY with one" in synthesis_prompt
+    assert "prior retrieved evidence only" in synthesis_prompt
+    agent_prompt = prompt_resources["HorizonKnowledgeAgentPrompt"]["Properties"]["Variants"][0]["TemplateConfiguration"]["Text"]["Text"]
+    assert "conversation_stage" in agent_prompt
+    assert "do not call search_knowledge_base or any other" in agent_prompt
     assert resources["HorizonAgentCoreKnowledgeHarnessRole"]["Type"] == "AWS::IAM::Role"
     knowledge_role_actions = {
         action
@@ -412,9 +525,10 @@ def test_agentcore_stack_separates_read_only_knowledge_and_maintenance_harnesses
     assert template["Outputs"]["KnowledgeHarnessArn"]["Value"] == "HorizonAgentCoreKnowledgeHarness.Arn"
     assert template["Outputs"]["KnowledgeGatewayTargetId"]["Value"] == "HorizonAgentCoreKnowledgeGatewayTarget.TargetId"
     assert template["Outputs"]["KnowledgeAgentHarnessArn"]["Value"] == "HorizonAgentCoreKnowledgeAgentHarness.Arn"
-    assert template["Outputs"]["MaintenanceTriagePromptArn"]["Value"] == "HorizonMaintenanceTriagePromptVersion"
-    assert template["Outputs"]["KnowledgeIntakePromptArn"]["Value"] == "HorizonKnowledgeIntakePromptVersion"
-    assert template["Outputs"]["KnowledgeSynthesisPromptArn"]["Value"] == "HorizonKnowledgeSynthesisPromptVersion"
+    assert prompt_template["Outputs"]["MaintenanceTriagePromptArn"]["Value"] == "HorizonMaintenanceTriagePromptVersion"
+    assert prompt_template["Outputs"]["KnowledgeIntakePromptArn"]["Value"] == "HorizonKnowledgeIntakePromptVersion"
+    assert prompt_template["Outputs"]["KnowledgeSynthesisPromptArn"]["Value"] == "HorizonKnowledgeSynthesisPromptVersion"
+    assert prompt_template["Outputs"]["PromptConfigPath"]["Value"].startswith("/applications/")
 
     maintenance = resources["HorizonAgentCoreHarness"]["Properties"]
     assert maintenance["AllowedTools"] == ["@horizon-property-tools"]

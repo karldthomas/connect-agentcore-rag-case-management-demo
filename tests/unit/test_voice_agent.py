@@ -118,6 +118,28 @@ class _FakeCaseLifecycle(_FakeCases):
         return {"relatedItemId": "comment-lifecycle-001"}
 
 
+def test_connect_preflight_selects_nova_sonic_without_case_lookup(monkeypatch) -> None:
+    monkeypatch.setattr(voice_agent, "resolve_conversation_mode", lambda: "connect_nova_sonic")
+
+    def unexpected_resident_lookup(_phone):
+        raise AssertionError("Nova Sonic routing must not perform the Lex preflight lookup")
+
+    monkeypatch.setattr(voice_agent, "_resident_context", unexpected_resident_lookup)
+
+    response = voice_agent._connect_preflight(
+        {
+            "Details": {
+                "ContactData": {
+                    "CustomerEndpoint": {"Address": "+19195550111"},
+                }
+            }
+        }
+    )
+
+    assert response["conversationMode"] == "connect_nova_sonic"
+    assert response["hasScheduledService"] == "false"
+
+
 def test_voice_fulfillment_creates_work_order_and_case(monkeypatch) -> None:
     monkeypatch.setenv("HORIZON_PROFILES_DOMAIN_NAME", "horizon-dev-profiles")
     monkeypatch.setenv("AWS_ACCOUNT_ID", "123456789012")

@@ -53,7 +53,11 @@ Parameters:
   KnowledgeAgentConfigProfileId:
     Type: String
     Default: ''
-    Description: AWS AppConfig profile ID for the knowledge-agent feature flag.
+    Description: AWS AppConfig profile ID for conversation and knowledge feature flags.
+  PromptConfigPath:
+    Type: String
+    Default: ''
+    Description: AWS AppConfig Agent path for active immutable Bedrock prompt versions.
   MaintenanceTriagePromptArn:
     Type: String
     Default: ''
@@ -79,6 +83,11 @@ Parameters:
     Type: String
     Default: '+1661'
     Description: Optional E.164 prefix used when ManagePhoneNumber is true.
+  NovaSonicModelId:
+    Type: String
+    Default: amazon.nova-2-5-sonic
+    AllowedPattern: '^amazon\.nova-[a-z0-9.-]+(?::[a-z0-9.-]+)?$'
+    Description: Bedrock foundation model used by the Lex locale for native Nova Sonic speech-to-speech.
 
 Conditions:
   ManagePhoneNumber: !Equals [!Ref ManagePhoneNumber, 'true']
@@ -134,12 +143,42 @@ Resources:
       Content: !Sub |
         {
           "Version": "2019-10-30",
-          "StartAction": "horizon-returning-caller-check",
+          "StartAction": "horizon-recording-analytics",
           "Metadata": {
             "entryPoint": "Horizon Residential inbound reference flow",
             "managedBy": "cloudformation"
           },
           "Actions": [
+            {
+              "Identifier": "horizon-recording-analytics",
+              "Type": "UpdateContactRecordingAndAnalyticsBehavior",
+              "Parameters": {
+                "VoiceBehavior": {
+                  "VoiceRecordingBehavior": {
+                    "RecordedParticipants": ["Agent", "Customer"],
+                    "IVRRecordingBehavior": "Enabled"
+                  },
+                  "VoiceAnalyticsBehavior": {
+                    "Enabled": "True",
+                    "AnalyticsLanguage": "en-US",
+                    "AnalyticsModes": ["PostContact", "AutomatedInteraction"],
+                    "ConversationalAnalyticsRedactionConfiguration": {
+                      "Enabled": "True",
+                      "RedactionResults": "RedactedOnly",
+                      "RedactionMaskMode": "PII"
+                    }
+                  }
+                }
+              },
+              "Transitions": {
+                "NextAction": "horizon-returning-caller-check",
+                "Errors": [
+                  {"NextAction": "horizon-returning-caller-check", "ErrorType": "NoMatchingError"},
+                  {"NextAction": "horizon-returning-caller-check", "ErrorType": "ChannelMismatch"}
+                ],
+                "Conditions": []
+              }
+            },
             {
               "Identifier": "horizon-returning-caller-check",
               "Type": "InvokeLambdaFunction",
@@ -150,7 +189,38 @@ Resources:
                 "ResponseValidation": {"ResponseType": "STRING_MAP"}
               },
               "Transitions": {
+                "NextAction": "horizon-select-conversation-mode",
+                "Errors": [{"NextAction": "horizon-greeting", "ErrorType": "NoMatchingError"}],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-select-conversation-mode",
+              "Type": "Compare",
+              "Parameters": {
+                "ComparisonValue": "$.External.conversationMode"
+              },
+              "Transitions": {
                 "NextAction": "horizon-check-returning-caller",
+                "Conditions": [
+                  {
+                    "NextAction": "horizon-nova-sonic-voice",
+                    "Condition": {"Operator": "Equals", "Operands": ["connect_nova_sonic"]}
+                  }
+                ],
+                "Errors": [{"NextAction": "horizon-check-returning-caller", "ErrorType": "NoMatchingCondition"}]
+              }
+            },
+            {
+              "Identifier": "horizon-nova-sonic-voice",
+              "Type": "UpdateContactTextToSpeechVoice",
+              "Parameters": {
+                "TextToSpeechVoice": "Matthew",
+                "TextToSpeechEngine": "generative",
+                "TextToSpeechStyle": "None"
+              },
+              "Transitions": {
+                "NextAction": "horizon-greeting",
                 "Errors": [{"NextAction": "horizon-greeting", "ErrorType": "NoMatchingError"}],
                 "Conditions": []
               }
@@ -665,13 +735,13 @@ Resources:
               StringEquals:
                 aws:SourceAccount: !Ref AWS::AccountId
       Policies:
-        - PolicyName: HorizonLexVoiceSynthesis
+        - PolicyName: HorizonNovaSonicSpeechToSpeech
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
               - Effect: Allow
-                Action: polly:SynthesizeSpeech
-                Resource: '*'
+                Action: bedrock:InvokeModel
+                Resource: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${NovaSonicModelId}
       Tags:
         - Key: Project
           Value: horizon-residential
@@ -751,10 +821,7 @@ Resources:
                 - !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:horizon-${EnvironmentName}-property-api
             - Effect: Allow
               Action: bedrock:GetPrompt
-              Resource: !If
-                - HasManagedPrompts
-                - [!Ref MaintenanceTriagePromptArn, !Ref KnowledgeIntakePromptArn, !Ref KnowledgeSynthesisPromptArn, !Ref KnowledgeAgentPromptArn]
-                - '*'
+              Resource: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:prompt/*
             - Effect: Allow
               Action:
                 - dynamodb:GetItem
@@ -780,10 +847,16 @@ Resources:
           HORIZON_KNOWLEDGE_BASE_ID: !Ref KnowledgeBaseId
           HORIZON_KNOWLEDGE_SESSION_TABLE_NAME: !Ref KnowledgeSessionTableName
           HORIZON_KNOWLEDGE_AGENT_MODE: bounded
+          HORIZON_CONVERSATION_MODE: connect_nova_sonic
+          HORIZON_CONVERSATION_MODE_APPCONFIG_PATH: !If
+            - HasKnowledgeAgentAppConfig
+            - !Sub /applications/${AppConfigApplicationId}/environments/${AppConfigEnvironmentId}/configurations/${KnowledgeAgentConfigProfileId}
+            - ''
           HORIZON_KNOWLEDGE_AGENT_APPCONFIG_PATH: !If
             - HasKnowledgeAgentAppConfig
             - !Sub /applications/${AppConfigApplicationId}/environments/${AppConfigEnvironmentId}/configurations/${KnowledgeAgentConfigProfileId}
             - ''
+          HORIZON_PROMPT_APPCONFIG_PATH: !Ref PromptConfigPath
           AWS_APPCONFIG_EXTENSION_PREFETCH_LIST: !If
             - HasKnowledgeAgentAppConfig
             - !Sub ${AppConfigApplicationId}:${AppConfigEnvironmentId}:${KnowledgeAgentConfigProfileId}
@@ -826,7 +899,7 @@ Resources:
     Type: AWS::Lex::Bot
     Properties:
       Name: !Sub horizon-${EnvironmentName}-voice-agent
-      Description: Voice maintenance intake agent for the Horizon Residential demonstration.
+      Description: Native Nova Sonic speech-to-speech maintenance intake bot for the Horizon Residential demonstration.
       RoleArn: !GetAtt HorizonLexBotRole.Arn
       AutoBuildBotLocales: true
       DataPrivacy:
@@ -841,11 +914,12 @@ Resources:
           Value: 'True'
       BotLocales:
         - LocaleId: en_US
-          Description: English resident support intake; the LLM owns request routing and escalation.
+          Description: English resident support intake using native Nova Sonic speech-to-speech; the application owns routing and escalation.
           NluConfidenceThreshold: 0.35
-          VoiceSettings:
-            Engine: generative
-            VoiceId: Danielle
+          UnifiedSpeechSettings:
+            SpeechFoundationModel:
+              ModelArn: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${NovaSonicModelId}
+              VoiceId: Matthew
           SlotTypes:
             - Name: CallbackNumberChoice
               Description: Whether the demo should use the inbound caller number or another callback number.
@@ -1411,6 +1485,9 @@ Outputs:
   ConnectPhoneNumberId: {Value: !Ref ConnectPhoneNumberId}
   ConnectPhoneNumber: {Value: !Ref ConnectPhoneNumber}
   ConnectCsrQueueId: {Value: !Ref ConnectCsrQueueId}
+  NovaSonicModelId: {Value: !Ref NovaSonicModelId}
+  NovaSonicSpeechModelArn:
+    Value: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${NovaSonicModelId}
   ConnectInstanceArn:
     Value: !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}
   CasesDomainArn:

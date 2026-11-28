@@ -1,11 +1,41 @@
 {
   "Version": "2019-10-30",
-  "StartAction": "horizon-returning-caller-check",
+  "StartAction": "horizon-recording-analytics",
   "Metadata": {
     "entryPoint": "Horizon Residential inbound voice AI case intake",
     "managedBy": "cloudformation"
   },
   "Actions": [
+    {
+      "Identifier": "horizon-recording-analytics",
+      "Type": "UpdateContactRecordingAndAnalyticsBehavior",
+      "Parameters": {
+        "VoiceBehavior": {
+          "VoiceRecordingBehavior": {
+            "RecordedParticipants": ["Agent", "Customer"],
+            "IVRRecordingBehavior": "Enabled"
+          },
+          "VoiceAnalyticsBehavior": {
+            "Enabled": "True",
+            "AnalyticsLanguage": "en-US",
+            "AnalyticsModes": ["PostContact", "AutomatedInteraction"],
+            "ConversationalAnalyticsRedactionConfiguration": {
+              "Enabled": "True",
+              "RedactionResults": "RedactedOnly",
+              "RedactionMaskMode": "PII"
+            }
+          }
+        }
+      },
+      "Transitions": {
+        "NextAction": "horizon-returning-caller-check",
+        "Errors": [
+          {"NextAction": "horizon-returning-caller-check", "ErrorType": "NoMatchingError"},
+          {"NextAction": "horizon-returning-caller-check", "ErrorType": "ChannelMismatch"}
+        ],
+        "Conditions": []
+      }
+    },
     {
       "Identifier": "horizon-returning-caller-check",
       "Type": "InvokeLambdaFunction",
@@ -16,7 +46,38 @@
         "ResponseValidation": {"ResponseType": "STRING_MAP"}
       },
       "Transitions": {
+        "NextAction": "horizon-select-conversation-mode",
+        "Errors": [{"NextAction": "horizon-greeting", "ErrorType": "NoMatchingError"}],
+        "Conditions": []
+      }
+    },
+    {
+      "Identifier": "horizon-select-conversation-mode",
+      "Type": "Compare",
+      "Parameters": {
+        "ComparisonValue": "$.External.conversationMode"
+      },
+      "Transitions": {
         "NextAction": "horizon-check-returning-caller",
+        "Conditions": [
+          {
+            "NextAction": "horizon-nova-sonic-voice",
+            "Condition": {"Operator": "Equals", "Operands": ["connect_nova_sonic"]}
+          }
+        ],
+        "Errors": [{"NextAction": "horizon-check-returning-caller", "ErrorType": "NoMatchingCondition"}]
+      }
+    },
+    {
+      "Identifier": "horizon-nova-sonic-voice",
+      "Type": "UpdateContactTextToSpeechVoice",
+      "Parameters": {
+        "TextToSpeechVoice": "Matthew",
+        "TextToSpeechEngine": "generative",
+        "TextToSpeechStyle": "None"
+      },
+      "Transitions": {
+        "NextAction": "horizon-greeting",
         "Errors": [{"NextAction": "horizon-greeting", "ErrorType": "NoMatchingError"}],
         "Conditions": []
       }

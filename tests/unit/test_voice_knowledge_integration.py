@@ -90,6 +90,53 @@ def test_case_offer_preserves_confirmation_prompt_when_answer_is_compacted() -> 
     assert "Third, schedule" in message
 
 
+def test_faq_answer_keeps_lex_open_for_another_question() -> None:
+    response = voice_agent._knowledge_lex_response(
+        _knowledge_event(),
+        KnowledgeResponse(
+            decision="ANSWER",
+            message="The maintenance guidance is in the resident handbook.",
+            evidence_ids=("kb-maintenance",),
+        ),
+    )
+
+    assert response["sessionState"]["dialogAction"] == {"type": "ElicitIntent"}
+    assert "The maintenance guidance is in the resident handbook." in response["messages"][0]["content"]
+    assert "Do you have anything else I can help you with?" in response["messages"][0]["content"]
+    assert response["sessionState"]["sessionAttributes"]["knowledgeFollowUpPending"] == "true"
+
+
+def test_faq_follow_up_no_closes_without_another_llm_call(monkeypatch) -> None:
+    orchestrator = _FakeOrchestrator(
+        KnowledgeResponse(decision="ANSWER", message="unused", evidence_ids=("kb-maintenance",))
+    )
+    monkeypatch.setattr(voice_agent, "_KNOWLEDGE_ORCHESTRATOR", orchestrator)
+    event = _knowledge_event("No, that's all")
+    event["sessionState"]["sessionAttributes"]["knowledgeFollowUpPending"] = "true"
+
+    response = voice_agent._knowledge_fulfill(event, cases_client=object(), profiles_client=object())
+
+    assert response["sessionState"]["dialogAction"] == {"type": "Close"}
+    assert "Goodbye" in response["messages"][0]["content"]
+    assert orchestrator.calls == []
+
+
+def test_faq_follow_up_yes_prompts_for_the_next_question(monkeypatch) -> None:
+    orchestrator = _FakeOrchestrator(
+        KnowledgeResponse(decision="ANSWER", message="unused", evidence_ids=("kb-maintenance",))
+    )
+    monkeypatch.setattr(voice_agent, "_KNOWLEDGE_ORCHESTRATOR", orchestrator)
+    event = _knowledge_event("Yes")
+    event["sessionState"]["sessionAttributes"]["knowledgeFollowUpPending"] = "true"
+
+    response = voice_agent._knowledge_fulfill(event, cases_client=object(), profiles_client=object())
+
+    assert response["sessionState"]["dialogAction"] == {"type": "ElicitIntent"}
+    assert response["messages"][0]["content"] == "What else can I help you with?"
+    assert response["sessionState"]["sessionAttributes"]["knowledgeFollowUpPending"] == "false"
+    assert orchestrator.calls == []
+
+
 def test_knowledge_yes_action_adapts_to_existing_case_writer(monkeypatch) -> None:
     orchestrator = _FakeOrchestrator(
         KnowledgeResponse(

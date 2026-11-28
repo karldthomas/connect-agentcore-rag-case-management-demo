@@ -3,9 +3,9 @@
 Horizon Residential is a synthetic Amazon Connect reference implementation for
 a property-management contact center. It demonstrates how a resident can ask
 for information, get an evidence-grounded answer, clarify an ambiguous request,
-or explicitly create and follow up on a maintenance Case. Its knowledge path
-has a default bounded mode and an AppConfig-controlled, tool-using AgentCore
-mode so the two approaches can be evaluated side by side.
+or explicitly create and follow up on a maintenance Case. Its conversation
+implementation is selected by AppConfig: two Lex-backed modes (bounded and
+true-agent) or a Connect-managed native Nova Sonic speech-to-speech path.
 
 All residents, properties, leases, conversations, work orders, and knowledge
 documents are synthetic. This repository is a reference architecture and demo,
@@ -18,11 +18,14 @@ The application combines five bounded responsibilities:
 ```mermaid
 flowchart LR
     resident[Resident] --> connect[Amazon Connect<br/>routing and contact history]
-    connect --> lex[Lex<br/>neutral transport intent]
-    lex --> app[Application<br/>authorization and transactions]
-    app --> mode[AppConfig<br/>knowledge-agent flag]
-    mode --> bounded[Bounded<br/>knowledge harness]
-    mode --> trueAgent[True AgentCore<br/>knowledge agent]
+    connect --> router[Connect entry flow<br/>feature router]
+    router --> mode{AppConfig<br/>conversation mode}
+    mode -->|lex_bounded| bounded[Lex + bounded<br/>knowledge path]
+    mode -->|lex_agent| trueAgent[Lex + true<br/>AgentCore path]
+    mode -->|connect_nova_sonic| nova[Connect + Nova Sonic<br/>speech-to-speech path]
+    bounded --> app[Application<br/>authorization and transactions]
+    trueAgent --> app
+    nova --> app
     app --> maintenance[AgentCore<br/>maintenance harness]
     bounded --> kb[Bedrock Knowledge Base]
     trueAgent --> knowledgeTools[Read-only Gateway<br/>search_knowledge_base]
@@ -35,59 +38,171 @@ flowchart LR
     classDef boundary fill:#ecfdf5,stroke:#059669,color:#111827;
     classDef durable fill:#fff7ed,stroke:#ea580c,color:#111827;
     class resident source;
-    class app,mode,bounded,trueAgent,knowledgeTools,maintenance,gateway boundary;
+    class router,mode,app,bounded,trueAgent,nova,maintenance,knowledgeTools,gateway boundary;
     class kb,property,cases durable;
 ```
 
-### Two knowledge implementations, one application boundary
+### Three implementations, one application boundary
 
-Horizon has two separate implementations of the knowledge workflow. They share
-the same resident session state, evidence validation, clarification behavior,
-Case-confirmation boundary, and application-owned Case writer. They differ in
-who orchestrates retrieval.
+Horizon has two Lex-backed knowledge implementations and one Connect-managed
+native speech-to-speech implementation. The three modes share the same authorization
+boundary, Case-confirmation policy, idempotent Case writer, and durable Connect
+Case model. The transport and conversation orchestrator are the parts selected
+by the feature flag.
 
 ```mermaid
 flowchart LR
-    request[Resident message] --> lambda[Voice-agent Lambda]
-    lambda --> flag{AppConfig<br/>horizon_knowledge_true_agent}
+    request[Resident contact] --> lambda[Connect entry router]
+    lambda --> flag{AppConfig<br/>horizon_conversation_mode}
 
-    flag -->|false, missing, or invalid| bIntake
+    flag -->|lex_bounded| bIntake
     subgraph bounded["Bounded implementation"]
+        bLex[Lex V2] --> bIntake
         bIntake[Intake LLM]
         bIntake --> bRetrieve[Application-managed Retrieve]
         bRetrieve --> bKB[Bedrock Knowledge Base]
         bKB --> bSynthesis[Synthesis LLM]
     end
 
-    flag -->|true| aLoop
+    flag -->|lex_agent| aLoop
     subgraph agent["True-agent implementation"]
+        aLex[Lex V2] --> aLoop
         aLoop[AgentCore model loop]
         aLoop -->|0..3 read-only searches| aTool[Gateway search_knowledge_base]
         aTool --> aKB[Bedrock Knowledge Base]
         aKB --> aLoop
     end
 
-    bSynthesis --> contract[Shared validated decision contract]
+    flag -->|connect_nova_sonic| novaS2S[Connect + Nova Sonic<br/>native speech-to-speech]
+    novaS2S --> contract
+    bSynthesis --> contract
     aLoop --> contract
     contract --> confirm[Shared Case confirmation boundary]
     confirm --> cases[Application-owned Connect Case write]
 ```
 
-| Concern | Bounded implementation | True-agent implementation |
-| --- | --- | --- |
-| Orchestration | Application calls an intake LLM, creates up to three queries, retrieves evidence, then calls a synthesis LLM | AgentCore owns the model loop and chooses whether to call the read-only Gateway search tool |
-| Retrieval | Application-managed Bedrock Knowledge Base `Retrieve` calls with merged, deduplicated evidence | `search_knowledge_base` through the isolated `horizonknowledgetools` Gateway target, with tool results parsed and evidence IDs validated by the adapter |
-| Default behavior | Default and fail-closed implementation; predictable bounded sequence | Explicit opt-in implementation with a six-iteration harness, short-lived isolated memory, and a bounded tool-call budget |
-| Writes and authorization | Neither knowledge implementation writes a Case or grants authorization | Same: the agent has no Case, property, browser, shell, or write tool; application code owns authorization, confirmation, and writes |
+| Concern | `lex_bounded` | `lex_agent` | `connect_nova_sonic` |
+| --- | --- | --- | --- |
+| Transport | Amazon Lex V2 plus the existing Lambda code hook | Amazon Lex V2 plus the existing Lambda code hook | Amazon Connect voice flow with an Amazon Nova Sonic speech-to-speech Lex locale; the same Lambda code hook remains the application boundary |
+| Orchestration | Application intake, retrieval, and synthesis sequence | AgentCore owns the bounded read-only tool loop | Connect owns audio transport and flow routing; Nova Sonic owns speech understanding/generation while Lex and Lambda own intents, knowledge, and Case boundaries |
+| Retrieval | Application-managed Bedrock Knowledge Base `Retrieve` calls | Read-only `search_knowledge_base` Gateway tool | Shared Lex/Lambda RAG path; the model receives no direct Case API or write tool |
+| Fallback | Default and fail-closed mode | Falls back to bounded Lex when unavailable | Falls back to bounded Lex when AppConfig is unavailable or invalid |
+| Writes and authorization | Application-owned confirmation and Case writer | Same | Same shared server-side authorization, confirmation, and idempotency boundary |
 
-AppConfig selects the implementation at request time; it does not replace
-authorization or decide whether a Case may be written. The Lambda AppConfig
-extension caches the hosted configuration locally. When
-`horizon_knowledge_true_agent.enabled` is `true`, the Lambda uses the
-AgentCore true-agent harness. When it is `false`, missing, malformed, or
-unavailable, the resolver uses the bounded implementation. This makes the
-true-agent path reversible without changing Lex, Connect, session storage, or
-Case schemas.
+AppConfig selects the implementation at contact entry; it does not replace
+authorization or decide whether a Case may be written. The mode flag is
+`horizon_conversation_mode` with the values `lex_bounded`, `lex_agent`, and
+`connect_nova_sonic`. The entry Lambda resolves it once and returns the mode as
+Connect flow data. The managed inbound flow either starts the Lex path or
+applies the Nova-compatible Set voice action before starting the same bounded
+Case-aware Lex transaction. If the flag is missing, malformed, or unavailable,
+the resolver uses `lex_bounded`.
+The legacy `horizon_knowledge_true_agent` boolean remains accepted for
+backward-compatible Lex-only configurations.
+
+### Voice-to-voice implementation
+
+The `connect_nova_sonic` mode is native speech-to-speech from the caller's
+perspective: Amazon Connect receives phone audio and returns expressive speech
+through the same call. The media and routing loop remain managed by Connect;
+the Lex `en_US` locale is configured with CloudFormation `UnifiedSpeechSettings`
+for the `amazon.nova-2-5-sonic` Bedrock foundation model. At contact entry:
+
+1. The inbound flow invokes `HorizonVoiceAgentFunction` synchronously. The
+   Lambda reads the AppConfig mode and returns it as Connect external data.
+2. For `connect_nova_sonic`, the flow uses the Set voice action
+   (`UpdateContactTextToSpeechVoice`) to select the Nova-compatible `Matthew`
+   voice and Generative speaking style.
+3. Connect starts the Lex V2 integration. The bot locale's unified speech
+   configuration sends the voice interaction through Nova Sonic, so the model
+   handles speech understanding and speech generation rather than a separate
+   Lex ASR plus Polly TTS pair. Connect still manages the flow and Lex dialog
+   state.
+4. The Lambda runs the configured intake/RAG or maintenance path and returns
+   text plus validated session attributes. Lex and the application retain the
+   intent/code-hook boundary; Nova Sonic renders the resulting response as
+   speech.
+5. If the resident confirms a maintenance request, the existing application
+   transaction resolves context and creates or updates the Connect Case. The
+   voice path never gives the model a direct Case-write capability.
+
+The implementation is deliberately Connect-managed rather than a custom raw
+audio WebSocket. The deployed flow still uses the CloudFormation-managed
+`ConnectParticipantWithLexBot` action for Lex orchestration, while the bot
+locale supplies the native Nova Sonic speech-to-speech model. The shared
+Lambda boundaries remain responsible for knowledge, authorization, and Case
+writes. If AppConfig is missing or invalid, the resolver fails closed to
+`lex_bounded`.
+
+```mermaid
+flowchart LR
+    caller[Caller] --> connect[Amazon Connect<br/>phone audio and contact flow]
+    connect --> entry[Entry Lambda<br/>AppConfig mode]
+    entry --> mode{AppConfig<br/>conversation mode}
+
+    mode -->|connect_nova_sonic| voice[Set voice<br/>Matthew / Generative]
+    voice --> lex[Lex V2 locale + Nova Sonic<br/>native speech-to-speech + Lambda code hook]
+    mode -->|lex_bounded| bounded[Lex + bounded<br/>knowledge path]
+    mode -->|lex_agent| agent[Lex + true AgentCore<br/>knowledge path]
+
+    lex --> app[Application<br/>authorization and transactions]
+    bounded --> app
+    agent --> app
+    app --> knowledge[Knowledge/RAG<br/>Bedrock KB or read-only Gateway]
+    app --> cases[Amazon Connect<br/>Cases and related items]
+
+    classDef source fill:#eef2ff,stroke:#4f46e5,color:#111827;
+    classDef boundary fill:#ecfdf5,stroke:#059669,color:#111827;
+    classDef durable fill:#fff7ed,stroke:#ea580c,color:#111827;
+    class caller source;
+    class connect,entry,mode,voice,lex,bounded,agent,app boundary;
+    class knowledge,cases durable;
+```
+
+The high-level voice branch expands into these CloudFormation-managed Connect
+contact-flow actions:
+
+```mermaid
+flowchart LR
+    caller[Caller]
+
+    subgraph inbound["Amazon Connect inbound contact flow"]
+        record[UpdateContactRecordingAndAnalyticsBehavior<br/>record voice + Contact Lens]
+        record --> preflight[InvokeLambdaFunction<br/>returning caller + AppConfig mode]
+        preflight --> mode{Compare<br/>$.External.conversationMode}
+        mode -->|connect_nova_sonic| voice[Set voice / UpdateContactTextToSpeechVoice<br/>Generative / Matthew]
+        mode -->|lex_bounded or lex_agent| returning{Compare<br/>$.External.hasScheduledService}
+        voice --> returning
+
+        returning -->|true| scheduled[MessageParticipant<br/>scheduled service message]
+        returning -->|false| greeting[MessageParticipant<br/>Horizon greeting]
+        scheduled --> lex[ConnectParticipantWithLexBot<br/>Lex V2 + Nova Sonic S2S locale<br/>Lambda code hook / 240-second timeout]
+        greeting --> lex
+
+        lex --> outcome{Compare<br/>$.Lex.DialogState<br/>+ escalateToCsr}
+        outcome -->|Fulfilled| caseMessage[MessageParticipant<br/>Case confirmation]
+        outcome -->|Failed / escalate| csrMessage[MessageParticipant<br/>CSR transfer message]
+        outcome -->|Input timeout| fallback[MessageParticipant<br/>voice fallback]
+        caseMessage --> disconnect[DisconnectParticipant]
+        fallback --> disconnect
+        csrMessage --> queue[UpdateContactTargetQueue<br/>TransferContactToQueue]
+        queue --> disconnect
+    end
+
+    caller --> record
+    lex --> app[VoiceAgentFunction<br/>RAG, AgentCore, Case policy]
+    app --> knowledge[Bedrock KB or<br/>read-only Gateway]
+    app --> cases[Amazon Connect Cases<br/>after confirmation]
+
+    classDef source fill:#eef2ff,stroke:#4f46e5,color:#111827;
+    classDef action fill:#ecfdf5,stroke:#059669,color:#111827;
+    classDef decision fill:#f0fdf4,stroke:#059669,color:#111827;
+    classDef durable fill:#fff7ed,stroke:#ea580c,color:#111827;
+    class caller source;
+    class record,preflight,voice,scheduled,greeting,lex,caseMessage,csrMessage,fallback,queue,disconnect,app action;
+    class mode,returning,outcome decision;
+    class knowledge,cases durable;
+```
 
 The ownership boundaries are intentional:
 
@@ -120,11 +235,11 @@ decisions cannot directly create or modify a Case.
 | Gateway                           | Exposes synthetic property tools through MCP and provides the separate `horizonknowledgetools` target with only `search_knowledge_base` for the true knowledge agent                                                                                                                                    |
 | Policy Engine                     | Enforces the Gateway’s Cedar policy in `ENFORCE` mode. IAM and server-side authorization context remain part of the decision; model-visible arguments cannot assert resident identity or authorization                                                                                                      |
 | Maintenance Harness               | Uses the in-region Bedrock model to review maintenance scope, category, severity, and intent, and can work with authorized property tools when that workflow needs them                                                                                                                                     |
-| Bounded Knowledge Harness         | Runs the read-only intake and synthesis decisions around application-managed retrieval. It has no property, Gateway, Case, browser, shell, or write tool and is the default mode                                                                                                                          |
+| Bounded Knowledge Harness         | Runs the read-only intake and synthesis decisions around application-managed retrieval. It has no property, Gateway, Case, browser, shell, or write tool and is the fail-closed Lex mode                                                                                                             |
 | True Knowledge Agent              | Uses a separate six-iteration harness and isolated short-lived memory. The model can call only the read-only Knowledge Gateway search tool, including up to three searches for a multipart question                                                                                                     |
 | Memory                            | Stores bounded maintenance context and isolated short-lived knowledge-agent context. Memory is not the durable Case record                                                                                                                                    |
-| AppConfig                         | Stores the `horizon_knowledge_true_agent` feature flag. The Lambda AppConfig extension caches the last known good value; missing, malformed, or unavailable dynamic configuration fails closed to bounded mode                                                            |
-| Managed Bedrock prompts and model | Versioned prompts define structured intake, maintenance triage, evidence synthesis, and true-agent contracts; the deployed reference model is `amazon.nova-lite-v1:0` unless configured otherwise                                                                                                     |
+| AppConfig                         | Stores the three-way `horizon_conversation_mode` flag, the legacy Lex knowledge flag, and the active immutable prompt-version pointer. The Connect/Nova-compatible voice branch is the configured default; missing, malformed, or unavailable dynamic configuration fails closed to `lex_bounded` |
+| Managed Bedrock prompts and model | `05-prompts.yaml` owns versioned intake, maintenance triage, evidence synthesis, and true-agent prompts. Its AppConfig pointer can change without updating AgentCore or Connect templates; the deployed reference model is `amazon.nova-lite-v1:0` unless configured otherwise |
 
 The final Case transaction is deliberately outside both knowledge harnesses.
 After an explicit resident confirmation, the application performs the
@@ -134,9 +249,10 @@ and idempotent.
 
 ## How the RAG system works
 
-The knowledge path has one evidence contract and two execution modes around a
-Bedrock Knowledge Base. The bounded mode is the default; the true-agent mode
-is selected by AppConfig without changing the session or Case boundaries.
+The Lex knowledge path has one evidence contract and two execution modes around
+a Bedrock Knowledge Base. `connect_nova_sonic` is the configured default;
+`lex_bounded` is the fail-closed path and `lex_agent` is selected by the
+conversation-mode flag without changing the session or Case boundaries.
 
 ```mermaid
 flowchart TD
@@ -159,8 +275,9 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    flag[AppConfig flag] -->|false| bounded2[Bounded path]
-    flag -->|true| agent2[True AgentCore path]
+    flag[AppConfig conversation mode] -->|lex_bounded| bounded2[Bounded Lex path]
+    flag -->|lex_agent| agent2[True-agent Lex path]
+    flag -->|connect_nova_sonic| nova2[Connect voice branch]
     bounded2 --> intake2[Intake LLM]
     intake2 --> retrieve2[Application-managed KB Retrieve]
     retrieve2 --> synth2[Synthesis LLM]
@@ -170,6 +287,7 @@ flowchart LR
     kb3 --> loop
     synth2 --> contract[Shared validated decision contract]
     loop --> contract
+    nova2 --> contract
     contract --> caseBoundary[Shared Case confirmation boundary]
 ```
 
@@ -194,13 +312,13 @@ flowchart LR
    persists short-lived conversation state, and appends a Case confirmation
    only when the model identified a separate maintenance request.
 
-The AppConfig flag is `horizon_knowledge_true_agent`. The initial deployment
-sets it to `false`. `01-state.yaml` owns the AppConfig application,
-environment, hosted feature-flag profile, and deployment; the DynamoDB
+The AppConfig mode flag is `horizon_conversation_mode`, initially set to
+`connect_nova_sonic`. `01-state.yaml` owns the AppConfig application, environment,
+hosted feature-flag profile, and deployment; the DynamoDB
 `HorizonKnowledgeSessionTable` stores only short-lived clarification and Case
 offer state. The Lambda AppConfig extension serves a cached configuration on
 localhost. If it is absent or returns malformed data, the application uses the
-bounded path.
+bounded Lex path.
 
 The model owns the meaning of the request. A symptom, the word “maintenance,”
 or a document mentioning a possible review does not automatically create a Case
@@ -416,12 +534,43 @@ After reviewing the plan, run the same command without `--plan` to deploy. See
 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for stack order, Connect
 configuration, retries, teardown, and Cognito setup.
 
-The deployment creates the AppConfig feature flag disabled. To evaluate the
-true knowledge agent, publish a new AppConfig hosted configuration version
-with `horizon_knowledge_true_agent.enabled` set to `true` and deploy it to the
-environment. No DynamoDB migration is needed. The flag is request-scoped and
-the Lambda extension refreshes it; a configuration failure returns to bounded
-mode. Disable the flag by deploying a version with `enabled: false`.
+Prompt-only changes use the independent prompt stack and its AppConfig active-version
+pointer. They do not rebuild AgentCore, Connect, the workflow, or the web bundle:
+
+```bash
+./deploy-all.sh --prompts-only \
+  --environment dev \
+  --release-id YYYYMMDD-horizon-prompts \
+  --profile "$AWS_PROFILE" \
+  --region "$AWS_REGION"
+```
+
+The first migration after adopting this path updates the Connect Lambda once to
+read `HORIZON_PROMPT_APPCONFIG_PATH`; subsequent prompt versions only need the
+prompt-only command.
+
+The deployment creates `horizon_conversation_mode` in `connect_nova_sonic` mode. To
+select another implementation, update that AppConfig flag (or publish a new
+hosted configuration version retaining the `flags`/`values`/`version` envelope
+from `01-state.yaml`). Its retrieval-time value is:
+
+```json
+{
+  "horizon_conversation_mode": {
+    "enabled": true,
+    "mode": "lex_agent"
+  }
+}
+```
+
+Use `lex_bounded`, `lex_agent`, or `connect_nova_sonic`. The
+`connect_nova_sonic` route is implemented in the managed inbound flow: Connect
+selects the Nova-compatible Set voice configuration, and the Lex V2 locale is
+configured with native Nova Sonic speech-to-speech settings. Lex and the Lambda
+code hook still provide the conversation and application boundary. A missing or
+invalid configuration fails closed to `lex_bounded`; the legacy
+`horizon_knowledge_true_agent.enabled` flag remains supported for Lex-only
+deployments.
 
 ## Further reading
 

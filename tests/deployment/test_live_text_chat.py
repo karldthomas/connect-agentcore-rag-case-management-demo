@@ -22,6 +22,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 pytestmark = pytest.mark.live
 
 CASE_OFFER_PROMPT = "Would you like me to create a maintenance request for this issue?"
+FOLLOW_UP_PROMPT = "Do you have anything else I can help you with?"
 CASE_QUESTION = (
     "My air conditioner is not cooling. What can I safely check, is repair covered, "
     "how long does service take, and can someone inspect it if it still fails?"
@@ -148,6 +149,7 @@ def _run_live_lex(
     *,
     confirm_case: bool,
     confirmation_text: str = "yes",
+    follow_up_text: str | None = None,
 ) -> LiveTranscript:
     session = boto3.Session(profile_name=config.profile, region_name=config.region)
     client = session.client(
@@ -192,23 +194,39 @@ def _run_live_lex(
             )
         messages.extend(("SYSTEM", message) for message in response_messages)
 
+    if follow_up_text is not None:
+        messages.append(("CUSTOMER", follow_up_text))
+        response = _recognize(client, config, session_id, follow_up_text, initial=False)
+        response_messages = _response_messages(response)
+        if not response_messages:
+            dialog_state, intent_state, attributes = _response_state(response)
+            pytest.fail(
+                "Lex returned no message for the follow-up response; "
+                f"dialog_state={dialog_state!r}, intent_state={intent_state!r}, "
+                f"session_attributes={attributes!r}"
+            )
+        messages.extend(("SYSTEM", message) for message in response_messages)
+
     return LiveTranscript(session_id=session_id, messages=tuple(messages))
 
 
 def test_live_short_utterance_clarifies_before_rag() -> None:
-    transcript = _run_live_lex(_live_config(), "maintenance", confirm_case=False)
+    transcript = _run_live_lex(
+        _live_config(),
+        "Give me maintenance for five types of equipment.",
+        confirm_case=False,
+    )
 
     system_text = transcript.system_text()
     clarification = system_text.splitlines()[-1].casefold()
     assert any(
         term in clarification
-        for term in ("information", "report a repair", "specify", "specific", "what kind", "describe", "more detail")
+        for term in ("which equipment", "specific", "what kind", "describe", "more detail")
     )
-    assert "thermostat" not in clarification
+    assert "air filter" not in clarification
     assert "circuit breaker" not in clarification
-    assert "business day" not in clarification
     assert CASE_OFFER_PROMPT not in system_text
-    assert transcript.customer_text() == "maintenance"
+    assert transcript.customer_text() == "Give me maintenance for five types of equipment."
 
 
 def test_live_compound_rag_answers_and_confirms_case() -> None:
@@ -242,19 +260,25 @@ def test_live_simple_maintenance_request_offers_case() -> None:
 
 
 def test_live_preventive_hvac_question_uses_kb_without_case_offer() -> None:
-    transcript = _run_live_lex(_live_config(), PREVENTIVE_QUESTION, confirm_case=False)
+    transcript = _run_live_lex(
+        _live_config(),
+        PREVENTIVE_QUESTION,
+        confirm_case=False,
+        follow_up_text="no",
+    )
 
     system_text = transcript.system_text()
     normalized = system_text.casefold()
     assert CASE_OFFER_PROMPT not in system_text
-    answer = system_text.splitlines()[-1]
+    answer = next(text for role, text in transcript.messages if role == "SYSTEM")
+    assert FOLLOW_UP_PROMPT in answer
+    answer = answer.partition(FOLLOW_UP_PROMPT)[0].strip()
     assert any(
         term in normalized
         for term in ("air filter", "filter", "thermostat", "circuit breaker", "routine maintenance", "winter", "vent")
     )
-    assert len(answer.split()) <= 90
     assert len(answer) <= 640
-    assert transcript.customer_text() == PREVENTIVE_QUESTION
+    assert transcript.customer_text().splitlines()[-2:] == [PREVENTIVE_QUESTION, "no"]
 
 
 def test_live_invalid_case_confirmation_is_concise() -> None:

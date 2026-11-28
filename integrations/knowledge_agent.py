@@ -18,11 +18,11 @@ import re
 import time
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import PurePosixPath
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Mapping, Protocol
 from urllib.parse import unquote, urlparse
 
 from integrations.prompt_management import BedrockManagedPromptRenderer, PromptRenderer
-from integrations.runtime_config import resolve_knowledge_agent_mode
+from integrations.runtime_config import resolve_knowledge_agent_mode, resolve_prompt_arns
 
 LOGGER = logging.getLogger(__name__)
 LOGGER.setLevel(logging.INFO)
@@ -33,26 +33,15 @@ INTAKE_ROUTES = {"FAQ", "CASE", "OVERLAP", "EMERGENCY", "CLARIFY"}
 ALLOWED_CATEGORIES = {"hvac", "plumbing", "electrical", "appliance", "general"}
 ALLOWED_SEVERITIES = {"low", "normal", "high", "emergency"}
 DEFAULT_NUMBER_OF_RESULTS = 5
-DEFAULT_MAX_CLARIFICATIONS = 1
+DEFAULT_MAX_CLARIFICATIONS = 2
 DEFAULT_SESSION_TTL_SECONDS = 1800
 DEFAULT_MAX_RETRIEVAL_QUERIES = 3
+MAX_STORED_EVIDENCE_ITEMS = DEFAULT_NUMBER_OF_RESULTS * DEFAULT_MAX_RETRIEVAL_QUERIES
+MAX_STORED_EVIDENCE_TEXT_CHARS = 6000
 MAX_MODEL_JSON_ATTEMPTS = 2
 MAX_INTAKE_RECONSIDERATIONS = 1
 CASE_OFFER_PROMPT = "Would you like me to create a maintenance request for this issue?"
-DEFAULT_CLARIFICATION_QUESTION = "Are you looking for information, or do you need to report a repair?"
-VAGUE_SHORT_REQUEST_TERMS = {
-    "appliance",
-    "assistance",
-    "electrical",
-    "help",
-    "hvac",
-    "issue",
-    "maintenance",
-    "plumbing",
-    "problem",
-    "repair",
-    "service",
-}
+DEFAULT_CLARIFICATION_QUESTION = "Could you tell me a little more about what you need help with?"
 EXPLICIT_MAINTENANCE_REQUEST_PATTERNS = (
     r"\b(?:send|dispatch)\s+(?:someone|a technician|maintenance|service)",
     r"\b(?:repair|fix|service|inspect)\s+(?:my|the|this|it|our)\b",
@@ -115,6 +104,9 @@ class KnowledgeDecision:
     severity: str = "normal"
     route: str = ""
     retrieval_queries: tuple[str, ...] = ()
+    # Internal handoff used when synthesis asks for a post-RAG clarification.
+    # It is never returned to the channel adapter.
+    retrieved_evidence: tuple[KnowledgeCandidate, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -153,11 +145,15 @@ class KnowledgeSessionState:
     original_question: str = ""
     clarification_count: int = 0
     awaiting_clarification: bool = False
+    post_rag_clarification_pending: bool = False
     pending_case_offer: bool = False
     pending_case_description: str = ""
     pending_category: str = "general"
     pending_severity: str = "normal"
     evidence_ids: list[str] = field(default_factory=list)
+    retrieved_evidence: list[dict[str, Any]] = field(default_factory=list)
+    retrieval_queries: list[str] = field(default_factory=list)
+    route: str = ""
     resolved_action: str = ""
     resolved_input_hash: str = ""
 
@@ -172,6 +168,20 @@ class KnowledgeSessionState:
             payload["clarification_count"] = 0
         evidence_ids = payload.get("evidence_ids", [])
         payload["evidence_ids"] = [str(item) for item in evidence_ids] if isinstance(evidence_ids, list) else []
+        payload["post_rag_clarification_pending"] = bool(payload.get("post_rag_clarification_pending", False))
+        retrieved_evidence = payload.get("retrieved_evidence", [])
+        payload["retrieved_evidence"] = (
+            [item for item in retrieved_evidence if isinstance(item, dict)][:MAX_STORED_EVIDENCE_ITEMS]
+            if isinstance(retrieved_evidence, list)
+            else []
+        )
+        retrieval_queries = payload.get("retrieval_queries", [])
+        payload["retrieval_queries"] = (
+            [str(item)[:300] for item in retrieval_queries if str(item).strip()][:DEFAULT_MAX_RETRIEVAL_QUERIES]
+            if isinstance(retrieval_queries, list)
+            else []
+        )
+        payload["route"] = str(payload.get("route") or "").strip().upper()
         payload["resolved_action"] = str(payload.get("resolved_action") or "")
         payload["resolved_input_hash"] = str(payload.get("resolved_input_hash") or "")
         return cls(**payload)
@@ -259,13 +269,6 @@ def _env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
 
 
-def _needs_initial_clarification(value: str) -> bool:
-    """Catch an obviously topic-only opening before model retrieval can over-answer."""
-
-    words = tuple(" ".join(str(value or "").casefold().split()).split())
-    return bool(words) and len(words) <= 2 and any(word in VAGUE_SHORT_REQUEST_TERMS for word in words)
-
-
 def _is_explicit_maintenance_request(value: str) -> bool:
     """Recognize an explicit service action without treating every FAQ as a Case."""
 
@@ -288,6 +291,65 @@ def _metadata_value(value: Any) -> Any:
     if isinstance(value, (str, int, float, bool)) or value is None:
         return value
     return str(value)
+
+
+def _serialize_evidence(candidates: tuple[KnowledgeCandidate, ...] | list[KnowledgeCandidate]) -> list[dict[str, Any]]:
+    """Serialize untrusted retrieval results for a short-lived session snapshot."""
+
+    serialized: list[dict[str, Any]] = []
+    for candidate in candidates[:MAX_STORED_EVIDENCE_ITEMS]:
+        serialized.append(
+            {
+                "evidence_id": str(candidate.evidence_id)[:160],
+                "text": str(candidate.text)[:MAX_STORED_EVIDENCE_TEXT_CHARS],
+                "score": max(0.0, float(candidate.score)),
+                "title": str(candidate.title)[:240],
+                "uri": str(candidate.uri)[:1000],
+                "metadata": {
+                    str(key): _metadata_value(value)
+                    for key, value in (candidate.metadata or {}).items()
+                },
+            }
+        )
+    return serialized
+
+
+def _deserialize_evidence(payload: list[dict[str, Any]]) -> list[KnowledgeCandidate]:
+    """Rehydrate only the bounded evidence fields needed for synthesis."""
+
+    candidates: list[KnowledgeCandidate] = []
+    for raw in payload[:MAX_STORED_EVIDENCE_ITEMS]:
+        evidence_id = " ".join(str(raw.get("evidence_id") or "").split()).strip()
+        text = " ".join(str(raw.get("text") or "").split()).strip()
+        if not evidence_id or not text:
+            continue
+        try:
+            score = max(0.0, float(raw.get("score", 0.0)))
+        except (TypeError, ValueError):
+            score = 0.0
+        metadata = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
+        candidates.append(
+            KnowledgeCandidate(
+                evidence_id=evidence_id[:160],
+                text=text[:MAX_STORED_EVIDENCE_TEXT_CHARS],
+                score=score,
+                title=" ".join(str(raw.get("title") or "").split())[:240],
+                uri=str(raw.get("uri") or "")[:1000],
+                metadata={str(key): _metadata_value(value) for key, value in metadata.items()},
+            )
+        )
+    return candidates
+
+
+def _format_evidence(candidates: list[KnowledgeCandidate] | tuple[KnowledgeCandidate, ...]) -> str:
+    """Format evidence for an LLM as untrusted, bounded context."""
+
+    blocks = [
+        f"<evidence id={json.dumps(candidate.evidence_id)} title={json.dumps(candidate.title)}>"
+        f"{candidate.text}</evidence>"
+        for candidate in candidates[:MAX_STORED_EVIDENCE_ITEMS]
+    ]
+    return "\n\n".join(blocks)[:24000] or "NO_RETRIEVED_EVIDENCE"
 
 
 class BedrockKnowledgeRetriever:
@@ -385,6 +447,17 @@ class KnowledgeDecisionEngine(Protocol):
         runtime_session_id: str = "",
     ) -> KnowledgeDecision: ...
 
+    def decide_from_evidence(
+        self,
+        question: str,
+        candidates: list[KnowledgeCandidate],
+        *,
+        clarification_count: int,
+        route: str,
+        retrieval_queries: tuple[str, ...],
+        runtime_session_id: str = "",
+    ) -> KnowledgeDecision: ...
+
 
 class KnowledgeAgentDecisionEngine(Protocol):
     """Contract for the parallel true-agent knowledge path."""
@@ -394,6 +467,17 @@ class KnowledgeAgentDecisionEngine(Protocol):
         question: str,
         *,
         clarification_count: int,
+        runtime_session_id: str = "",
+    ) -> KnowledgeDecision: ...
+
+    def decide_from_evidence(
+        self,
+        question: str,
+        candidates: list[KnowledgeCandidate],
+        *,
+        clarification_count: int,
+        route: str,
+        retrieval_queries: tuple[str, ...],
         runtime_session_id: str = "",
     ) -> KnowledgeDecision: ...
 
@@ -412,6 +496,19 @@ class _UnavailableKnowledgeDecisionEngine:
         raise KnowledgeAgentError("bounded knowledge engine is not configured")
 
     def decide(
+        self,
+        question: str,
+        candidates: list[KnowledgeCandidate],
+        *,
+        clarification_count: int,
+        route: str,
+        retrieval_queries: tuple[str, ...],
+        runtime_session_id: str = "",
+    ) -> KnowledgeDecision:
+        del question, candidates, clarification_count, route, retrieval_queries, runtime_session_id
+        raise KnowledgeAgentError("bounded knowledge engine is not configured")
+
+    def decide_from_evidence(
         self,
         question: str,
         candidates: list[KnowledgeCandidate],
@@ -733,25 +830,33 @@ class AgentCoreKnowledgeDecisionEngine:
             max_tokens=min(self.max_tokens, 900),
         )
         decision = validate_intake_decision(parsed, clarification_count=clarification_count)
-        if (
-            decision.route == "CLARIFY"
-            and clarification_count == 0
-            and MAX_INTAKE_RECONSIDERATIONS > 0
-        ):
-            # Keep semantic ownership with the LLM. A first-pass clarification
-            # can be an over-cautious model response, especially for a clear
-            # multipart turn. Re-read the same managed prompt once and ask the
-            # model to distinguish genuinely missing topic information from
-            # multiple information and service clauses.
-            reconsider_prompt = (
-                f"{prompt}\n\n"
-                "Reconsider the classification before returning CLARIFY. The customer may ask several "
-                "complete questions in one message. Do not use CLARIFY merely because the message is "
-                "multipart or contains a symptom. If one clause asks for information and another asks "
-                "for repair, service, inspection, or maintenance help, return OVERLAP with sufficient=true "
-                "and preserve every knowledge need in retrieval_queries. Use CLARIFY only when the topic "
-                "or requested action is genuinely missing. Return only the JSON object."
-            )
+        if decision.route == "CLARIFY" and MAX_INTAKE_RECONSIDERATIONS > 0:
+            # Keep semantic ownership with the LLM. Re-read a clarification
+            # once with a channel-aware instruction so a valid follow-up topic
+            # is not mistaken for another missing detail.
+            if clarification_count > 0:
+                reconsider_instruction = (
+                    "The conversation contains a non-empty follow-up after an earlier clarification. The "
+                    "text after `Customer clarification:` is the resident's answer to the previous question. "
+                    "If it supplies any topic, category, system, symptom, or service area, return FAQ with "
+                    "sufficient=true and create a retrieval query for general guidance when the action is "
+                    "unstated. Do not ask the resident to repeat the topic or require a narrower subtype. "
+                    "Use CLARIFY only when the follow-up contains no usable topic or action, or is clearly "
+                    "unrelated to residential support."
+                )
+            else:
+                reconsider_instruction = (
+                    "The customer may ask several complete questions in one message. Do not use CLARIFY "
+                    "merely because the message is multipart or contains a symptom. If one clause asks "
+                    "for information and another asks for repair, service, inspection, or maintenance help, "
+                    "return OVERLAP with sufficient=true and preserve every knowledge need in retrieval_queries. "
+                    "Use CLARIFY only when the topic or requested action is genuinely missing. If the topic, "
+                    "system, issue, symptom, category, or service area is missing, ask for that topic first. "
+                    "A phrase that names only a broad action or domain without a concrete subject is not a "
+                    "usable topic; ask what specific subject or issue the resident needs help with. Do not ask "
+                    "only whether the resident wants information or repair until a concrete subject is known."
+                )
+            reconsider_prompt = f"{prompt}\n\nReconsider the classification before returning CLARIFY. {reconsider_instruction} Return only the JSON object."
             reconsidered = self._invoke(
                 f"intake-reconsider|{reconsider_prompt}",
                 runtime_session_id=runtime_session_id or question,
@@ -770,20 +875,60 @@ class AgentCoreKnowledgeDecisionEngine:
         retrieval_queries: tuple[str, ...],
         runtime_session_id: str = "",
     ) -> KnowledgeDecision:
-        evidence = "\n\n".join(
-            f"<evidence id={json.dumps(candidate.evidence_id)} title={json.dumps(candidate.title)}>"
-            f"{candidate.text}</evidence>"
-            for candidate in candidates
+        return self._decide_from_evidence(
+            question,
+            candidates,
+            clarification_count=clarification_count,
+            route=route,
+            retrieval_queries=retrieval_queries,
+            runtime_session_id=runtime_session_id,
+            conversation_stage="initial",
         )
+
+    def decide_from_evidence(
+        self,
+        question: str,
+        candidates: list[KnowledgeCandidate],
+        *,
+        clarification_count: int,
+        route: str,
+        retrieval_queries: tuple[str, ...],
+        runtime_session_id: str = "",
+    ) -> KnowledgeDecision:
+        """Synthesize a post-RAG follow-up without performing another retrieval."""
+
+        return self._decide_from_evidence(
+            question,
+            candidates,
+            clarification_count=clarification_count,
+            route=route,
+            retrieval_queries=retrieval_queries,
+            runtime_session_id=runtime_session_id,
+            conversation_stage="post_rag_clarification",
+        )
+
+    def _decide_from_evidence(
+        self,
+        question: str,
+        candidates: list[KnowledgeCandidate],
+        *,
+        clarification_count: int,
+        route: str,
+        retrieval_queries: tuple[str, ...],
+        runtime_session_id: str,
+        conversation_stage: str,
+    ) -> KnowledgeDecision:
+        evidence = _format_evidence(candidates)
         retrieval_plan = "\n".join(f"- {item}" for item in retrieval_queries) or "NO_RETRIEVAL_PLAN"
         prompt = self.prompt_renderer.render(
             self.synthesis_prompt_arn,
             {
                 "route": route,
                 "clarification_count": str(max(0, clarification_count)),
+                "conversation_stage": conversation_stage,
                 "customer_question": question[:2000],
                 "retrieval_plan": retrieval_plan[:1200],
-                "retrieved_evidence": evidence[:24000] or "NO_RETRIEVED_EVIDENCE",
+                "retrieved_evidence": evidence,
             },
         )
         parsed = self._invoke(
@@ -791,7 +936,8 @@ class AgentCoreKnowledgeDecisionEngine:
             runtime_session_id=runtime_session_id or question,
             max_tokens=self.max_tokens,
         )
-        return validate_decision(parsed, candidates, clarification_count=clarification_count)
+        decision = validate_decision(parsed, candidates, clarification_count=clarification_count)
+        return replace(decision, retrieved_evidence=tuple(candidates))
 
 
 class AgentCoreKnowledgeAgentDecisionEngine:
@@ -831,6 +977,9 @@ class AgentCoreKnowledgeAgentDecisionEngine:
         prompt: str,
         *,
         runtime_session_id: str,
+        max_iterations: int | None = None,
+        allow_retrieval: bool = True,
+        require_tool_evidence: bool = True,
     ) -> tuple[dict[str, Any], list[KnowledgeCandidate], tuple[str, ...]]:
         request_prompt = prompt
         for attempt in range(MAX_MODEL_JSON_ATTEMPTS):
@@ -840,14 +989,14 @@ class AgentCoreKnowledgeAgentDecisionEngine:
                 runtimeUserId="horizon-knowledge-agent",
                 actorId="horizon-knowledge-agent",
                 messages=[{"role": "user", "content": [{"text": request_prompt}]}],
-                maxIterations=self.max_iterations,
+                maxIterations=max_iterations or self.max_iterations,
                 maxTokens=self.max_tokens,
                 timeoutSeconds=self.timeout_seconds,
             )
             output, candidates, queries = _stream_agent_output(response)
             parsed = _parse_json_object(output)
             decision = str(parsed.get("decision") or "").strip().upper() if parsed else ""
-            needs_grounding_retry = decision == "ANSWER" and not candidates
+            needs_grounding_retry = require_tool_evidence and decision == "ANSWER" and not candidates
             if parsed is not None and not needs_grounding_retry:
                 return parsed, candidates, queries
             LOGGER.warning(
@@ -856,12 +1005,18 @@ class AgentCoreKnowledgeAgentDecisionEngine:
                 parsed is None,
                 needs_grounding_retry,
             )
+            retry_instruction = (
+                "For factual guidance, call search_knowledge_base before returning and use only its returned "
+                "evidence_ids."
+                if allow_retrieval
+                else "Do not call search_knowledge_base or any other tool; use only the supplied prior evidence."
+            )
             request_prompt = (
                 f"{prompt}\n\nReturn only one complete, valid JSON object. "
                 "Do not include markdown fences, reasoning, or commentary. "
-                "For factual guidance, call search_knowledge_base before returning and use only its "
-                "returned evidence_ids. For an explicit repair, service, inspection, fix, dispatch, or "
-                "maintenance-request action, return ANSWER_WITH_CASE_OFFER with case_description."
+                f"{retry_instruction} "
+                "For an explicit repair, service, inspection, fix, dispatch, or maintenance-request action, "
+                "return ANSWER_WITH_CASE_OFFER with case_description."
             )
         # A syntactically valid answer without tool evidence is still useful
         # to the orchestrator's explicit-action policy. Let that policy run a
@@ -883,6 +1038,8 @@ class AgentCoreKnowledgeAgentDecisionEngine:
             {
                 "customer_message": question[:4000],
                 "clarification_count": str(max(0, clarification_count)),
+                "conversation_stage": "initial",
+                "retrieved_evidence": "NO_PRIOR_RETRIEVED_EVIDENCE",
             },
         )
         parsed, candidates, queries = self._invoke(
@@ -890,7 +1047,45 @@ class AgentCoreKnowledgeAgentDecisionEngine:
             runtime_session_id=runtime_session_id or question,
         )
         decision = validate_decision(parsed, candidates, clarification_count=clarification_count)
-        return replace(decision, retrieval_queries=queries)
+        return replace(decision, retrieval_queries=queries, retrieved_evidence=tuple(candidates))
+
+    def decide_from_evidence(
+        self,
+        question: str,
+        candidates: list[KnowledgeCandidate],
+        *,
+        clarification_count: int,
+        route: str,
+        retrieval_queries: tuple[str, ...],
+        runtime_session_id: str = "",
+    ) -> KnowledgeDecision:
+        """Synthesize from a prior evidence snapshot without another tool call."""
+
+        prompt = self.prompt_renderer.render(
+            self.agent_prompt_arn,
+            {
+                "customer_message": question[:4000],
+                "clarification_count": str(max(0, clarification_count)),
+                "conversation_stage": "post_rag_clarification",
+                "retrieved_evidence": _format_evidence(candidates),
+            },
+        )
+        parsed, _, queries = self._invoke(
+            f"knowledge-agent|{prompt}",
+            runtime_session_id=runtime_session_id or question,
+            max_iterations=1,
+            allow_retrieval=False,
+            require_tool_evidence=False,
+        )
+        if queries:
+            raise KnowledgeAgentError("true agent attempted retrieval during post-RAG clarification")
+        decision = validate_decision(parsed, candidates, clarification_count=clarification_count)
+        return replace(
+            decision,
+            route=decision.route or route,
+            retrieval_queries=retrieval_queries,
+            retrieved_evidence=tuple(candidates),
+        )
 
 
 def _runtime_session_id(session_id: str) -> str:
@@ -1130,6 +1325,173 @@ class KnowledgeOrchestrator:
             route=route,
         )
 
+    def _save_post_rag_clarification(
+        self,
+        session_id: str,
+        *,
+        original_question: str,
+        clarification_count: int,
+        route: str,
+        retrieval_queries: tuple[str, ...],
+        candidates: list[KnowledgeCandidate] | tuple[KnowledgeCandidate, ...],
+        evidence_ids: tuple[str, ...],
+        message: str,
+    ) -> KnowledgeResponse:
+        """Persist prior evidence so a clarification never triggers new RAG."""
+
+        if clarification_count >= self.max_clarifications or not candidates:
+            self.store.delete(session_id)
+            return KnowledgeResponse(
+                decision="ESCALATE",
+                message=DETAIL_ESCALATION_MESSAGE if candidates else GROUNDING_ESCALATION_MESSAGE,
+                evidence_ids=evidence_ids,
+                clarification_count=clarification_count,
+                retrieval_queries=retrieval_queries,
+                route=route,
+            )
+        evidence = tuple(candidates[:MAX_STORED_EVIDENCE_ITEMS])
+        state = KnowledgeSessionState(
+            session_id=session_id,
+            original_question=original_question,
+            clarification_count=clarification_count + 1,
+            awaiting_clarification=True,
+            post_rag_clarification_pending=True,
+            evidence_ids=list(evidence_ids),
+            retrieved_evidence=_serialize_evidence(evidence),
+            retrieval_queries=list(retrieval_queries),
+            route=route,
+        )
+        self.store.put(state)
+        return KnowledgeResponse(
+            decision="CLARIFY",
+            message=message,
+            evidence_ids=evidence_ids,
+            clarification_count=state.clarification_count,
+            retrieval_queries=retrieval_queries,
+            route=route,
+        )
+
+    def _synthesize_from_previous_evidence(
+        self,
+        question: str,
+        candidates: list[KnowledgeCandidate],
+        *,
+        clarification_count: int,
+        route: str,
+        retrieval_queries: tuple[str, ...],
+        runtime_session_id: str,
+    ) -> KnowledgeDecision:
+        """Use synthesis only; the caller intentionally does not have a retriever path."""
+
+        if self.agent_engine is not None and self._agent_mode_enabled():
+            decide_from_evidence = getattr(self.agent_engine, "decide_from_evidence", None)
+            if callable(decide_from_evidence):
+                return decide_from_evidence(
+                    question,
+                    candidates,
+                    clarification_count=clarification_count,
+                    route=route,
+                    retrieval_queries=retrieval_queries,
+                    runtime_session_id=runtime_session_id,
+                )
+        decide_from_evidence = getattr(self.decision_engine, "decide_from_evidence", None)
+        if callable(decide_from_evidence):
+            return decide_from_evidence(
+                question,
+                candidates,
+                clarification_count=clarification_count,
+                route=route,
+                retrieval_queries=retrieval_queries,
+                runtime_session_id=runtime_session_id,
+            )
+        # Test doubles and older local adapters may only implement the original
+        # synthesis method. They still receive the stored evidence and cannot
+        # reach the retriever from this branch.
+        return self.decision_engine.decide(
+            question,
+            candidates,
+            clarification_count=clarification_count,
+            route=route,
+            retrieval_queries=retrieval_queries,
+            runtime_session_id=runtime_session_id,
+        )
+
+    def _handle_post_rag_clarification(
+        self,
+        session_id: str,
+        user_text: str,
+        state: KnowledgeSessionState,
+    ) -> KnowledgeResponse:
+        """Answer a post-RAG narrowing turn from the stored evidence only."""
+
+        candidates = _deserialize_evidence(state.retrieved_evidence)
+        if not candidates:
+            self.store.delete(session_id)
+            return KnowledgeResponse(
+                decision="ESCALATE",
+                message=GROUNDING_ESCALATION_MESSAGE,
+                evidence_ids=tuple(state.evidence_ids),
+                clarification_count=state.clarification_count,
+                route=state.route or "FAQ",
+            )
+        question = f"{state.original_question}\nCustomer clarification: {user_text}"
+        route = state.route or "FAQ"
+        retrieval_queries = tuple(state.retrieval_queries)
+        try:
+            decision = self._synthesize_from_previous_evidence(
+                question,
+                candidates,
+                clarification_count=state.clarification_count,
+                route=route,
+                retrieval_queries=retrieval_queries,
+                runtime_session_id=session_id,
+            )
+        except KnowledgeAgentError:
+            LOGGER.warning("post-RAG clarification synthesis failed", exc_info=True)
+            self.store.delete(session_id)
+            return KnowledgeResponse(
+                decision="ESCALATE",
+                message=GROUNDING_ESCALATION_MESSAGE,
+                evidence_ids=tuple(state.evidence_ids),
+                clarification_count=state.clarification_count,
+                retrieval_queries=retrieval_queries,
+                route=route,
+            )
+        evidence_ids = tuple(dict.fromkeys(decision.evidence_ids))
+        if decision.decision == "CLARIFY":
+            return self._save_post_rag_clarification(
+                session_id,
+                original_question=state.original_question,
+                clarification_count=state.clarification_count,
+                route=route,
+                retrieval_queries=retrieval_queries,
+                candidates=candidates,
+                evidence_ids=evidence_ids,
+                message=decision.clarification_question or decision.response,
+            )
+        self.store.delete(session_id)
+        if decision.decision == "ANSWER_WITH_CASE_OFFER":
+            return self._case_offer_response(
+                session_id,
+                original_question=state.original_question,
+                case_description=decision.case_description or state.original_question,
+                category=decision.category,
+                severity=decision.severity,
+                message_prefix=_remove_case_offer_prompt(decision.response),
+                clarification_count=state.clarification_count,
+                evidence_ids=evidence_ids,
+                retrieval_queries=retrieval_queries,
+                route=decision.route if decision.route in {"CASE", "OVERLAP"} else route,
+            )
+        return KnowledgeResponse(
+            decision=decision.decision,
+            message=decision.response,
+            evidence_ids=evidence_ids,
+            clarification_count=state.clarification_count,
+            retrieval_queries=retrieval_queries,
+            route=decision.route or route,
+        )
+
     def offer_case(
         self,
         session_id: str,
@@ -1163,20 +1525,8 @@ class KnowledgeOrchestrator:
         if state and state.pending_case_offer:
             return self._handle_case_offer(state, user_text)
 
-        if state is None and _needs_initial_clarification(user_text):
-            state = KnowledgeSessionState(
-                session_id=session_id,
-                original_question=user_text,
-                clarification_count=1,
-                awaiting_clarification=True,
-            )
-            self.store.put(state)
-            return KnowledgeResponse(
-                decision="CLARIFY",
-                message=DEFAULT_CLARIFICATION_QUESTION,
-                clarification_count=state.clarification_count,
-                route="CLARIFY",
-            )
+        if state and state.post_rag_clarification_pending:
+            return self._handle_post_rag_clarification(session_id, user_text, state)
 
         if self.agent_engine is not None and self._agent_mode_enabled():
             return self._handle_agent(session_id, user_text, state)
@@ -1267,30 +1617,15 @@ class KnowledgeOrchestrator:
             )
         evidence_ids = tuple(dict.fromkeys(decision.evidence_ids))
         if decision.decision == "CLARIFY":
-            if clarification_count >= self.max_clarifications:
-                self.store.delete(session_id)
-                return KnowledgeResponse(
-                    decision="ESCALATE",
-                    message=DETAIL_ESCALATION_MESSAGE,
-                    evidence_ids=evidence_ids,
-                    clarification_count=clarification_count,
-                    route=intake.route,
-                )
-            state = KnowledgeSessionState(
-                session_id=session_id,
+            return self._save_post_rag_clarification(
+                session_id,
                 original_question=original_question,
-                clarification_count=clarification_count + 1,
-                awaiting_clarification=True,
-                evidence_ids=list(evidence_ids),
-            )
-            self.store.put(state)
-            return KnowledgeResponse(
-                decision="CLARIFY",
-                message=decision.clarification_question or decision.response,
-                evidence_ids=evidence_ids,
-                clarification_count=state.clarification_count,
-                retrieval_queries=retrieval_queries,
+                clarification_count=clarification_count,
                 route=intake.route,
+                retrieval_queries=retrieval_queries,
+                candidates=list(decision.retrieved_evidence or tuple(candidates)),
+                evidence_ids=evidence_ids,
+                message=decision.clarification_question or decision.response,
             )
 
         if decision.decision == "ANSWER_WITH_CASE_OFFER":
@@ -1411,31 +1746,15 @@ class KnowledgeOrchestrator:
                 route=intake.route,
             )
         if decision.decision == "CLARIFY":
-            if clarification_count >= self.max_clarifications:
-                self.store.delete(session_id)
-                return KnowledgeResponse(
-                    decision="ESCALATE",
-                    message=DETAIL_ESCALATION_MESSAGE,
-                    evidence_ids=evidence_ids,
-                    clarification_count=clarification_count,
-                    retrieval_queries=retrieval_queries,
-                    route=intake.route,
-                )
-            state = KnowledgeSessionState(
-                session_id=session_id,
+            return self._save_post_rag_clarification(
+                session_id,
                 original_question=original_question,
-                clarification_count=clarification_count + 1,
-                awaiting_clarification=True,
-                evidence_ids=list(evidence_ids),
-            )
-            self.store.put(state)
-            return KnowledgeResponse(
-                decision="CLARIFY",
-                message=decision.clarification_question or decision.response,
-                evidence_ids=evidence_ids,
-                clarification_count=state.clarification_count,
-                retrieval_queries=retrieval_queries,
+                clarification_count=clarification_count,
                 route=intake.route,
+                retrieval_queries=retrieval_queries,
+                candidates=list(decision.retrieved_evidence or tuple(candidates)),
+                evidence_ids=evidence_ids,
+                message=decision.clarification_question or decision.response,
             )
         self.store.delete(session_id)
         return KnowledgeResponse(
@@ -1610,31 +1929,37 @@ class KnowledgeOrchestrator:
             )
 
         if decision.decision == "CLARIFY":
-            if clarification_count >= self.max_clarifications:
-                self.store.delete(session_id)
+            if not decision.retrieved_evidence and not retrieval_queries:
+                if clarification_count >= self.max_clarifications:
+                    self.store.delete(session_id)
+                    return KnowledgeResponse(
+                        decision="ESCALATE",
+                        message=DETAIL_ESCALATION_MESSAGE,
+                        clarification_count=clarification_count,
+                        route="CLARIFY",
+                    )
+                state = KnowledgeSessionState(
+                    session_id=session_id,
+                    original_question=original_question,
+                    clarification_count=clarification_count + 1,
+                    awaiting_clarification=True,
+                )
+                self.store.put(state)
                 return KnowledgeResponse(
-                    decision="ESCALATE",
-                    message=DETAIL_ESCALATION_MESSAGE,
-                    evidence_ids=evidence_ids,
-                    clarification_count=clarification_count,
-                    retrieval_queries=retrieval_queries,
+                    decision="CLARIFY",
+                    message=decision.clarification_question or decision.response,
+                    clarification_count=state.clarification_count,
                     route="CLARIFY",
                 )
-            state = KnowledgeSessionState(
-                session_id=session_id,
+            return self._save_post_rag_clarification(
+                session_id,
                 original_question=original_question,
-                clarification_count=clarification_count + 1,
-                awaiting_clarification=True,
-                evidence_ids=list(evidence_ids),
-            )
-            self.store.put(state)
-            return KnowledgeResponse(
-                decision="CLARIFY",
-                message=decision.clarification_question or decision.response,
-                evidence_ids=evidence_ids,
-                clarification_count=state.clarification_count,
+                clarification_count=clarification_count,
+                route=route,
                 retrieval_queries=retrieval_queries,
-                route="CLARIFY",
+                candidates=list(decision.retrieved_evidence),
+                evidence_ids=evidence_ids,
+                message=decision.clarification_question or decision.response,
             )
 
         if decision.decision == "ANSWER_WITH_CASE_OFFER":
@@ -1725,7 +2050,9 @@ class KnowledgeOrchestrator:
         )
 
 
-def build_default_orchestrator() -> KnowledgeOrchestrator:
+def build_default_orchestrator(
+    prompt_arns: Mapping[str, str] | None = None,
+) -> KnowledgeOrchestrator:
     """Build the configured production boundary for a Lambda invocation."""
 
     number_of_results = int(_env("HORIZON_KNOWLEDGE_NUMBER_OF_RESULTS", str(DEFAULT_NUMBER_OF_RESULTS)))
@@ -1746,8 +2073,13 @@ def build_default_orchestrator() -> KnowledgeOrchestrator:
     bounded_harness_arn = _env("HORIZON_KNOWLEDGE_AGENTCORE_HARNESS_ARN") or _env(
         "HORIZON_AGENTCORE_HARNESS_ARN"
     )
-    intake_prompt_arn = _env("HORIZON_KNOWLEDGE_INTAKE_PROMPT_ARN")
-    synthesis_prompt_arn = _env("HORIZON_KNOWLEDGE_SYNTHESIS_PROMPT_ARN")
+    managed_prompt_arns = dict(prompt_arns or resolve_prompt_arns())
+    intake_prompt_arn = managed_prompt_arns.get("knowledge_intake", "") or _env(
+        "HORIZON_KNOWLEDGE_INTAKE_PROMPT_ARN"
+    )
+    synthesis_prompt_arn = managed_prompt_arns.get("knowledge_synthesis", "") or _env(
+        "HORIZON_KNOWLEDGE_SYNTHESIS_PROMPT_ARN"
+    )
     from_agentcore: KnowledgeDecisionEngine
     if bounded_harness_arn and intake_prompt_arn and synthesis_prompt_arn:
         from_agentcore = AgentCoreKnowledgeDecisionEngine(
@@ -1758,7 +2090,9 @@ def build_default_orchestrator() -> KnowledgeOrchestrator:
     else:
         from_agentcore = _UnavailableKnowledgeDecisionEngine()
     agent_harness_arn = _env("HORIZON_KNOWLEDGE_AGENTCORE_AGENT_HARNESS_ARN")
-    agent_prompt_arn = _env("HORIZON_KNOWLEDGE_AGENT_PROMPT_ARN")
+    agent_prompt_arn = managed_prompt_arns.get("knowledge_agent", "") or _env(
+        "HORIZON_KNOWLEDGE_AGENT_PROMPT_ARN"
+    )
     agent_engine = (
         AgentCoreKnowledgeAgentDecisionEngine(
             agent_harness_arn,
