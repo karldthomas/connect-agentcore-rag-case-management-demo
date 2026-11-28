@@ -46,26 +46,9 @@
         "ResponseValidation": {"ResponseType": "STRING_MAP"}
       },
       "Transitions": {
-        "NextAction": "horizon-select-conversation-mode",
-        "Errors": [{"NextAction": "horizon-select-conversation-mode", "ErrorType": "NoMatchingError"}],
-        "Conditions": []
-      }
-    },
-    {
-      "Identifier": "horizon-select-conversation-mode",
-      "Type": "Compare",
-      "Parameters": {
-        "ComparisonValue": "$.External.conversationMode"
-      },
-      "Transitions": {
         "NextAction": "horizon-nova-sonic-voice",
-        "Conditions": [
-          {
-            "NextAction": "horizon-nova-sonic-voice",
-            "Condition": {"Operator": "Equals", "Operands": ["connect_nova_sonic"]}
-          }
-        ],
-        "Errors": [{"NextAction": "horizon-nova-sonic-voice", "ErrorType": "NoMatchingCondition"}]
+        "Errors": [{"NextAction": "horizon-nova-sonic-voice", "ErrorType": "NoMatchingError"}],
+        "Conditions": []
       }
     },
     {
@@ -130,7 +113,7 @@
         "Text": "$.External.scheduledMessage"
       },
       "Transitions": {
-        "NextAction": "horizon-lex-agent",
+        "NextAction": "horizon-q-agent",
         "Errors": [{"NextAction": "horizon-greeting", "ErrorType": "NoMatchingError"}],
         "Conditions": []
       }
@@ -142,13 +125,13 @@
         "Text": "Thank you for calling Horizon Residential. I can help with a home warranty repair."
       },
       "Transitions": {
-        "NextAction": "horizon-lex-agent",
+        "NextAction": "horizon-q-agent",
         "Errors": [{"NextAction": "horizon-disconnect", "ErrorType": "NoMatchingError"}],
         "Conditions": []
       }
     },
     {
-      "Identifier": "horizon-lex-agent",
+      "Identifier": "horizon-q-agent",
       "Type": "ConnectParticipantWithLexBot",
       "Parameters": {
         "Text": "Tell me what home repair or household equipment problem you are calling about.",
@@ -163,17 +146,17 @@
         "LexTimeoutSeconds": {"Text": "240"}
       },
       "Transitions": {
-        "NextAction": "horizon-agent-return",
+        "NextAction": "horizon-q-return",
         "Errors": [
           {"NextAction": "horizon-voice-fallback", "ErrorType": "InputTimeLimitExceeded"},
-          {"NextAction": "horizon-agent-return", "ErrorType": "NoMatchingError"},
-          {"NextAction": "horizon-agent-return", "ErrorType": "NoMatchingCondition"}
+          {"NextAction": "horizon-q-return", "ErrorType": "NoMatchingError"},
+          {"NextAction": "horizon-q-return", "ErrorType": "NoMatchingCondition"}
         ],
         "Conditions": []
       }
     },
     {
-      "Identifier": "horizon-agent-return",
+      "Identifier": "horizon-q-return",
       "Type": "Compare",
       "Parameters": {
         "ComparisonValue": "$.Lex.SessionAttributes.Tool"

@@ -8,17 +8,18 @@ proof of concept is centered on Amazon Connect Cases: a maintenance Case
 contains the contact-center work-order state, while Connect contacts,
 recordings, and transcripts remain the evidence attached to that Case.
 
-The implemented slice includes Connect voice and text-test flows, a bounded
-AgentCore maintenance triage path, a synthetic property API, and a read-only
-Cognito-protected Case Media Explorer. The broader requirements in this file
-describe the target architecture and future expansion of the POC.
+The implemented slice includes the native Connect/Nova Sonic speech-to-speech
+voice flow, a Connect text-test flow, a read-only AgentCore knowledge target,
+a synthetic property API, and a read-only Cognito-protected Case Media
+Explorer. The broader requirements in this file describe the target
+architecture and future expansion of the POC.
 
 This distinction matters: “implemented” means code or infrastructure exists
 and has local or contract verification; it does not imply that the latest
 change has been deployed to AWS. “Deferred” identifies a target capability
 that is not part of the current POC.
 
-## Current implementation status — 2026-11-26
+## Current implementation status — 2026-11-28
 
 ### Implemented in the current POC
 
@@ -26,15 +27,16 @@ that is not part of the current POC.
   maintenance/billing/lease/complaint templates, custom fields, a layout,
   template tags, and tag-restricted Connect security profiles.
 - An inbound Connect voice flow and a separate Connect text test flow using
-  Lex V2 and a Lambda fulfillment function. Both flows enable Contact Lens
-  analytics; the voice flow records agent and customer audio.
+  the native Connect/Q orchestration path. The Nova-compatible Lex locale is
+  the Connect-managed transport; the Lambda is limited to entry metadata and
+  the trusted Case action. Both flows enable Contact Lens analytics; the
+  voice flow records agent and customer audio.
 - Synthetic resident, property, unit, lease, account, and maintenance data in
-  the local/deployed property API. Voice fulfillment uses phone lookup and
-  Customer Profiles to establish resident context.
-- AgentCore Gateway, policy, memory, Harness, and typed property tools. The
-  voice/text fulfillment path invokes AgentCore for structured maintenance
-  scope, intent, category, urgency, and a short paraphrased issue summary;
-  application code validates the result before writing a Case.
+  the local/deployed property API. The trusted Case action uses Customer
+  Profiles and server-side context to establish resident ownership.
+- An AgentCore Gateway, enforced policy, and read-only knowledge Lambda target.
+  The native Connect orchestration agent retrieves evidence through MCP; it
+  has no direct Case or property write tool.
 - New maintenance intake creates one Connect Case whose fields include the
   work-order ID, status, scheduled service time, technician/dispatch owner,
   issue details, resident/property correlation, and access class.
@@ -71,9 +73,8 @@ that is not part of the current POC.
   it is not a production property-management integration. The state stack
   still declares a legacy work-order table, but the active maintenance flow
   stores its durable work-order state in Connect Cases.
-- Knowledge ingestion/retrieval, operational configuration, prompt lifecycle
-  management, custom reporting, Contact Lens quality scorecards, CI/CD, and
-  clean-account deployment validation remain roadmap work.
+- Operational configuration, custom reporting, Contact Lens quality scorecards,
+  CI/CD, and clean-account deployment validation remain roadmap work.
 
 ### Known behavior limits
 
@@ -187,10 +188,10 @@ Deferred:
 
 Configured or used by the POC:
 
-- Connect voice and text contact flows, Lex V2, a configured CSR queue input,
-  and Connect security profiles.
-- Customer Profiles lookup/create by phone in the maintenance fulfillment
-  path.
+- Connect voice and text contact flows, the Nova-compatible Lex transport,
+  Amazon Q in Connect, a configured CSR queue input, and Connect security
+  profiles.
+- Customer Profiles lookup/create by phone at the trusted Case boundary.
 - Native Cases, Case fields/templates/layouts, Case tags, related contacts,
   and Contact Lens analytics.
 
@@ -201,14 +202,15 @@ Not yet implemented end to end:
 
 ### 5.3 AI and Knowledge Services
 
-The POC implements Amazon Bedrock AgentCore resources for bounded
-maintenance triage: Gateway, enforced policy, typed property tools, Memory,
-Harness, and CloudWatch logging. The fulfillment code treats the caller
-utterance as untrusted input, validates the returned JSON, and does not allow
-the model to write a Case directly.
+The POC implements the native Connect dependency needed for grounded
+conversation: an AgentCore Gateway, an enforced policy, and a read-only
+knowledge Lambda target. The Connect orchestration agent treats retrieved
+content as untrusted evidence and does not receive a Case or property write
+tool. The trusted Lambda boundary validates the returned Case action before
+writing Connect Cases.
 
-The knowledge-base, prompt-management, evaluation, and broad self-service
-capabilities described elsewhere in this case study are deferred.
+Prompt-management, evaluation, and broad self-service capabilities described
+elsewhere in this case study are deferred.
 
 ### 5.4 Application Integration
 
@@ -472,8 +474,8 @@ target operating model.
 Implemented:
 
 - The inbound voice and text flows preserve Case/returning-caller attributes.
-- Scope failure or an uncompleted Lex fulfillment transfers to the configured
-  CSR queue and has a queue-at-capacity fallback message.
+- Scope failure or an uncompleted native Connect/Q interaction transfers to
+  the configured CSR queue and has a queue-at-capacity fallback message.
 
 Deferred:
 
@@ -607,33 +609,27 @@ explicit authorization, and appropriate confirmation.
 
 ### 12.4 Implemented AgentCore Integration
 
-The POC provisions and locally exercises a bounded custom agent architecture
-using:
+The POC provisions and locally exercises the native knowledge dependency using:
 
 - AgentCore Gateway and enforced Policy
-- An MCP-compatible Lambda tool target
-- AgentCore Memory and Harness
-- IAM roles and CloudWatch logging
+- An MCP-compatible read-only Lambda knowledge target
+- IAM roles and CloudWatch logging for the target
 
-Available typed tools:
+The native Connect orchestration agent can use:
 
-- Get resident information
-- Get account balance
-- Get payment history
-- Get lease information
-- Get maintenance status
-- Create an idempotent synthetic maintenance work order after authorization
+- `search_knowledge_base` for evidence-grounded guidance
+- `Complete`, `Escalate`, and `CreateMaintenanceCase` Return-to-Control actions
 
-The voice/text path uses the AgentCore Harness as a non-mutating maintenance
-scope and intent gate. It requests a short paraphrased issue summary, then
-the Lambda code validates the structured output and performs the Case write.
-The model is not trusted with Case writes, resident authorization, or scope
-decisions without code validation.
+The voice/text path keeps the model outside the Case write boundary. Connect
+returns the requested Case action to the Lambda, which validates the contact,
+resident context, Case ownership, and idempotency before creating or updating
+the Case. The model is not trusted with Case writes, resident authorization,
+or identity selection.
 
 AgentCore is therefore a bounded assistance/orchestration layer in this POC;
 native Connect remains authoritative for routing, profiles, Cases, contacts,
-and the maintenance work-order record. Knowledge retrieval, broad self-
-service, and autonomous back-office workflows remain deferred.
+and the maintenance work-order record. Broad self-service and autonomous
+back-office workflows remain deferred.
 
 ## 13. Agent Workspace
 
@@ -721,15 +717,14 @@ designs.
 
 ## 15. AI Agent Assistance
 
-The implemented AI assistance is limited to maintenance triage during the
-Lex fulfillment path, not a full live CSR-assistance product.
+The implemented AI assistance is limited to grounded knowledge retrieval and
+native Connect orchestration, not a full live CSR-assistance product.
 
 ### Implemented capabilities
 
-- Identify customer intent from conversation context.
-- Classify maintenance scope, category, urgency, and returning-caller intent.
-- Produce a short paraphrased issue summary for the caller-facing response.
-- Reject malformed/low-confidence model output before a Case write.
+- Retrieve synthetic knowledge evidence through the read-only MCP target.
+- Return a bounded completion, escalation, or Case action to Connect.
+- Keep Case creation behind the trusted Lambda validation boundary.
 
 Knowledge retrieval, CSR recommendations, live Agent Workspace assistance,
 sentiment, and full interaction summaries are deferred.

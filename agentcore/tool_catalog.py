@@ -8,12 +8,11 @@ the reference deployment without requiring a second persistence service.
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from typing import Any, Callable
 
 from contracts.models import AuthorizationTier
-from integrations.knowledge_agent import BedrockKnowledgeRetriever
+from .knowledge import configured_retriever
 from property_system.fixtures import build_seed_store
 from property_system.models import MaintenanceRequest
 from property_system.store import AuthorizationError, IdempotencyConflict, PropertyStore, StoreNotFound
@@ -207,17 +206,7 @@ class PropertyToolCatalog:
             raise ValueError("query must be 300 characters or fewer")
         retriever = self.knowledge_retriever
         if retriever is None:
-            knowledge_base_id = os.environ.get("HORIZON_KNOWLEDGE_BASE_ID", "").strip()
-            if not knowledge_base_id:
-                raise ValueError("knowledge base is not configured")
-            try:
-                number_of_results = int(os.environ.get("HORIZON_KNOWLEDGE_NUMBER_OF_RESULTS", "5"))
-            except ValueError:
-                number_of_results = 5
-            retriever = BedrockKnowledgeRetriever(
-                knowledge_base_id,
-                number_of_results=number_of_results,
-            )
+            retriever = configured_retriever()
         candidates = retriever.retrieve(question)
         return {
             "query": question,

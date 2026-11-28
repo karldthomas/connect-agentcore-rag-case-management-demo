@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Horizon durable state tables for case links, interactions, and legacy integrations.
+Description: Horizon durable state tables for Case links, interactions, and retained migration data.
 
 Parameters:
   EnvironmentName: {Type: String}
@@ -10,191 +10,6 @@ Parameters:
   ConnectPhoneNumber: {Type: String, Default: ''}
 
 Resources:
-  HorizonAppConfigApplication:
-    Type: AWS::AppConfig::Application
-    Properties:
-      Name: !Sub horizon-${EnvironmentName}
-      Description: Horizon Residential runtime feature configuration.
-      Tags:
-        - Key: Project
-          Value: horizon-residential
-        - Key: Environment
-          Value: !Ref EnvironmentName
-
-  HorizonAppConfigEnvironment:
-    Type: AWS::AppConfig::Environment
-    Properties:
-      ApplicationId: !Ref HorizonAppConfigApplication
-      Name: !Ref EnvironmentName
-      Description: !Sub Horizon Residential ${EnvironmentName} runtime configuration.
-      Tags:
-        - Key: Project
-          Value: horizon-residential
-        - Key: Environment
-          Value: !Ref EnvironmentName
-
-  HorizonKnowledgeAgentConfigProfile:
-    Type: AWS::AppConfig::ConfigurationProfile
-    Properties:
-      ApplicationId: !Ref HorizonAppConfigApplication
-      Name: knowledge-agent
-      Description: Feature flags for Horizon conversation and knowledge routing.
-      LocationUri: hosted
-      Type: AWS.AppConfig.FeatureFlags
-      Validators:
-        - Type: JSON_SCHEMA
-          Content: |
-            {
-              "type": "object",
-              "required": ["version", "flags", "values"],
-              "properties": {
-                "version": {"enum": ["1"]},
-                "flags": {
-                  "type": "object",
-                  "required": ["horizon_knowledge_true_agent", "horizon_conversation_mode"],
-                  "properties": {
-                    "horizon_knowledge_true_agent": {"type": "object"},
-                    "horizon_conversation_mode": {"type": "object"}
-                  },
-                  "additionalProperties": true
-                },
-                "values": {
-                  "type": "object",
-                  "required": ["horizon_knowledge_true_agent", "horizon_conversation_mode"],
-                  "properties": {
-                    "horizon_knowledge_true_agent": {
-                      "type": "object",
-                      "required": ["enabled"],
-                      "properties": {
-                        "enabled": {"type": "boolean"},
-                        "_createdAt": {"type": "string"},
-                        "_updatedAt": {"type": "string"}
-                      },
-                      "additionalProperties": false
-                    },
-                    "horizon_conversation_mode": {
-                      "type": "object",
-                      "required": ["enabled", "mode"],
-                      "properties": {
-                        "enabled": {"type": "boolean"},
-                        "mode": {"enum": ["lex_bounded", "lex_agent", "connect_nova_sonic"]},
-                        "_createdAt": {"type": "string"},
-                        "_updatedAt": {"type": "string"}
-                      },
-                      "additionalProperties": false
-                    }
-                  },
-                  "additionalProperties": true
-                }
-              },
-              "additionalProperties": false
-            }
-      Tags:
-        - Key: Project
-          Value: horizon-residential
-        - Key: Environment
-          Value: !Ref EnvironmentName
-
-  HorizonKnowledgeAgentConfigVersion:
-    Type: AWS::AppConfig::HostedConfigurationVersion
-    Properties:
-      ApplicationId: !Ref HorizonAppConfigApplication
-      ConfigurationProfileId: !Ref HorizonKnowledgeAgentConfigProfile
-      ContentType: application/json
-      VersionLabel: !Sub ${ReleaseId}-knowledge-agent
-      Content: |
-        {
-          "flags": {
-            "horizon_knowledge_true_agent": {
-              "name": "Horizon knowledge true agent",
-              "description": "Enable the bounded, read-only, multi-step knowledge agent."
-            },
-            "horizon_conversation_mode": {
-              "name": "Horizon conversation implementation",
-              "description": "Select the Lex bounded, Lex AgentCore, or Connect/Nova Sonic implementation.",
-              "attributes": {
-                "mode": {
-                  "description": "Conversation implementation selected at contact entry.",
-                  "constraints": {
-                    "type": "string",
-                    "enum": ["lex_bounded", "lex_agent", "connect_nova_sonic"]
-                  }
-                }
-              }
-            }
-          },
-          "values": {
-            "horizon_knowledge_true_agent": {
-              "enabled": false
-            },
-            "horizon_conversation_mode": {
-              "enabled": true,
-              "mode": "connect_nova_sonic"
-            }
-          },
-          "version": "1"
-        }
-
-  HorizonAppConfigDeploymentStrategy:
-    Type: AWS::AppConfig::DeploymentStrategy
-    Properties:
-      Name: !Sub horizon-${EnvironmentName}-all-at-once
-      Description: Immediate feature configuration rollout for the synthetic reference environment.
-      DeploymentDurationInMinutes: 0
-      FinalBakeTimeInMinutes: 0
-      GrowthFactor: 100
-      GrowthType: LINEAR
-      ReplicateTo: NONE
-      Tags:
-        - Key: Project
-          Value: horizon-residential
-        - Key: Environment
-          Value: !Ref EnvironmentName
-
-  HorizonKnowledgeAgentConfigDeployment:
-    Type: AWS::AppConfig::Deployment
-    DependsOn:
-      - HorizonAppConfigEnvironment
-      - HorizonKnowledgeAgentConfigProfile
-      - HorizonKnowledgeAgentConfigVersion
-      - HorizonAppConfigDeploymentStrategy
-    Properties:
-      ApplicationId: !Ref HorizonAppConfigApplication
-      EnvironmentId: !Ref HorizonAppConfigEnvironment
-      ConfigurationProfileId: !Ref HorizonKnowledgeAgentConfigProfile
-      ConfigurationVersion: !Ref HorizonKnowledgeAgentConfigVersion
-      DeploymentStrategyId: !Ref HorizonAppConfigDeploymentStrategy
-      Description: !Sub Deploy the ${EnvironmentName} Horizon knowledge-agent feature flag.
-      Tags:
-        - Key: Project
-          Value: horizon-residential
-        - Key: Environment
-          Value: !Ref EnvironmentName
-
-  HorizonKnowledgeSessionTable:
-    Type: AWS::DynamoDB::Table
-    Properties:
-      TableName: !Sub horizon-${EnvironmentName}-knowledge-sessions
-      BillingMode: PAY_PER_REQUEST
-      AttributeDefinitions:
-        - AttributeName: SessionId
-          AttributeType: S
-      KeySchema:
-        - AttributeName: SessionId
-          KeyType: HASH
-      TimeToLiveSpecification:
-        AttributeName: ExpiresAt
-        Enabled: true
-      PointInTimeRecoverySpecification:
-        PointInTimeRecoveryEnabled: false
-      SSESpecification:
-        SSEEnabled: true
-      Tags:
-        - Key: Project
-          Value: horizon-residential
-        - Key: Environment
-          Value: !Ref EnvironmentName
-
   HorizonCaseLinkTable:
     Type: AWS::DynamoDB::Table
     Properties:
@@ -270,16 +85,9 @@ Outputs:
   ConnectInstanceId: {Value: !Ref ConnectInstanceId}
   ConnectPhoneNumberId: {Value: !Ref ConnectPhoneNumberId}
   ConnectPhoneNumber: {Value: !Ref ConnectPhoneNumber}
-  AppConfigApplicationId: {Value: !Ref HorizonAppConfigApplication}
-  AppConfigEnvironmentId: {Value: !Ref HorizonAppConfigEnvironment}
-  KnowledgeAgentConfigProfileId: {Value: !Ref HorizonKnowledgeAgentConfigProfile}
-  KnowledgeAgentConfigPath:
-    Value: !Sub /applications/${HorizonAppConfigApplication}/environments/${HorizonAppConfigEnvironment}/configurations/${HorizonKnowledgeAgentConfigProfile}
   CaseLinkTableName: {Value: !Ref HorizonCaseLinkTable}
   CaseLinkTableArn: {Value: !GetAtt HorizonCaseLinkTable.Arn}
   InteractionTableName: {Value: !Ref HorizonInteractionTable}
   InteractionTableArn: {Value: !GetAtt HorizonInteractionTable.Arn}
   WorkOrderTableName: {Value: !Ref HorizonWorkOrderTable}
   WorkOrderTableArn: {Value: !GetAtt HorizonWorkOrderTable.Arn}
-  KnowledgeSessionTableName: {Value: !Ref HorizonKnowledgeSessionTable}
-  KnowledgeSessionTableArn: {Value: !GetAtt HorizonKnowledgeSessionTable.Arn}

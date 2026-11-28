@@ -21,62 +21,6 @@ Parameters:
     Type: String
     Default: ''
     Description: Lambda ARN used by the voice agent to sign property API requests.
-  AgentCoreHarnessArn:
-    Type: String
-    Default: ''
-    Description: Existing bounded AgentCore Harness used for voice-call assistance.
-  KnowledgeAgentCoreHarnessArn:
-    Type: String
-    Default: ''
-    Description: Read-only AgentCore Harness used to decide resident KB responses.
-  KnowledgeAgentCoreAgentHarnessArn:
-    Type: String
-    Default: ''
-    Description: Multi-step read-only AgentCore knowledge agent harness.
-  KnowledgeBaseId:
-    Type: String
-    Default: ''
-    Description: Bedrock Knowledge Base used for read-only resident guidance retrieval.
-  KnowledgeSessionTableName:
-    Type: String
-    Default: ''
-    Description: DynamoDB table for short-lived knowledge clarification and Case-offer state.
-  KnowledgeSessionTableArn:
-    Type: String
-    Default: ''
-    Description: ARN of the short-lived knowledge session table.
-  AppConfigApplicationId:
-    Type: String
-    Default: ''
-    Description: AWS AppConfig application ID for Horizon runtime feature flags.
-  AppConfigEnvironmentId:
-    Type: String
-    Default: ''
-    Description: AWS AppConfig environment ID for Horizon runtime feature flags.
-  KnowledgeAgentConfigProfileId:
-    Type: String
-    Default: ''
-    Description: AWS AppConfig profile ID for conversation and knowledge feature flags.
-  PromptConfigPath:
-    Type: String
-    Default: ''
-    Description: AWS AppConfig Agent path for active immutable Bedrock prompt versions.
-  MaintenanceTriagePromptArn:
-    Type: String
-    Default: ''
-    Description: Versioned Bedrock Prompt Management prompt for maintenance triage.
-  KnowledgeIntakePromptArn:
-    Type: String
-    Default: ''
-    Description: Versioned Bedrock Prompt Management prompt for pre-RAG intake and decomposition.
-  KnowledgeSynthesisPromptArn:
-    Type: String
-    Default: ''
-    Description: Versioned Bedrock Prompt Management prompt for evidence-grounded responses.
-  KnowledgeAgentPromptArn:
-    Type: String
-    Default: ''
-    Description: Versioned Bedrock Prompt Management prompt for the multi-step knowledge agent.
   ManagePhoneNumber:
     Type: String
     Default: 'false'
@@ -96,20 +40,6 @@ Conditions:
   ManagePhoneNumber: !Equals [!Ref ManagePhoneNumber, 'true']
   HasExistingPhoneNumber: !Not [!Equals [!Ref ConnectPhoneNumberId, '']]
   HasPhoneNumber: !Or [!Condition ManagePhoneNumber, !Condition HasExistingPhoneNumber]
-  HasAgentCoreHarness: !Not [!Equals [!Ref AgentCoreHarnessArn, '']]
-  HasKnowledgeAgentCoreHarness: !Not [!Equals [!Ref KnowledgeAgentCoreHarnessArn, '']]
-  HasKnowledgeAgentCoreAgentHarness: !Not [!Equals [!Ref KnowledgeAgentCoreAgentHarnessArn, '']]
-  HasKnowledgeBase: !Not [!Equals [!Ref KnowledgeBaseId, '']]
-  HasKnowledgeSessionTable: !Not [!Equals [!Ref KnowledgeSessionTableArn, '']]
-  HasKnowledgeAgentAppConfig: !And
-    - !Not [!Equals [!Ref AppConfigApplicationId, '']]
-    - !Not [!Equals [!Ref AppConfigEnvironmentId, '']]
-    - !Not [!Equals [!Ref KnowledgeAgentConfigProfileId, '']]
-  HasManagedPrompts: !And
-    - !Not [!Equals [!Ref MaintenanceTriagePromptArn, '']]
-    - !Not [!Equals [!Ref KnowledgeIntakePromptArn, '']]
-    - !Not [!Equals [!Ref KnowledgeSynthesisPromptArn, '']]
-    - !Not [!Equals [!Ref KnowledgeAgentPromptArn, '']]
   HasPropertyApiFunctionArn: !Not [!Equals [!Ref PropertyApiFunctionArn, '']]
 
 Resources:
@@ -192,26 +122,9 @@ Resources:
                 "ResponseValidation": {"ResponseType": "STRING_MAP"}
               },
               "Transitions": {
-                "NextAction": "horizon-select-conversation-mode",
-                "Errors": [{"NextAction": "horizon-select-conversation-mode", "ErrorType": "NoMatchingError"}],
-                "Conditions": []
-              }
-            },
-            {
-              "Identifier": "horizon-select-conversation-mode",
-              "Type": "Compare",
-              "Parameters": {
-                "ComparisonValue": "$.External.conversationMode"
-              },
-              "Transitions": {
                 "NextAction": "horizon-nova-sonic-voice",
-                "Conditions": [
-                  {
-                    "NextAction": "horizon-nova-sonic-voice",
-                    "Condition": {"Operator": "Equals", "Operands": ["connect_nova_sonic"]}
-                  }
-                ],
-                "Errors": [{"NextAction": "horizon-nova-sonic-voice", "ErrorType": "NoMatchingCondition"}]
+                "Errors": [{"NextAction": "horizon-nova-sonic-voice", "ErrorType": "NoMatchingError"}],
+                "Conditions": []
               }
             },
             {
@@ -276,7 +189,7 @@ Resources:
                 "Text": "$.External.scheduledMessage"
               },
               "Transitions": {
-                "NextAction": "horizon-lex-agent",
+                "NextAction": "horizon-q-agent",
                 "Errors": [{"NextAction": "horizon-greeting", "ErrorType": "NoMatchingError"}],
                 "Conditions": []
               }
@@ -288,13 +201,13 @@ Resources:
                 "Text": "Thank you for calling Horizon Residential. I can help with a home warranty repair."
               },
               "Transitions": {
-                "NextAction": "horizon-lex-agent",
+                "NextAction": "horizon-q-agent",
                 "Errors": [{"NextAction": "horizon-disconnect", "ErrorType": "NoMatchingError"}],
                 "Conditions": []
               }
             },
             {
-              "Identifier": "horizon-lex-agent",
+              "Identifier": "horizon-q-agent",
               "Type": "ConnectParticipantWithLexBot",
               "Parameters": {
                 "Text": "Tell me what home repair or household equipment problem you are calling about.",
@@ -313,17 +226,17 @@ Resources:
                 }
               },
               "Transitions": {
-                "NextAction": "horizon-agent-return",
+                "NextAction": "horizon-q-return",
                 "Errors": [
                   {"NextAction": "horizon-voice-fallback", "ErrorType": "InputTimeLimitExceeded"},
-                  {"NextAction": "horizon-agent-return", "ErrorType": "NoMatchingError"},
-                  {"NextAction": "horizon-agent-return", "ErrorType": "NoMatchingCondition"}
+                  {"NextAction": "horizon-q-return", "ErrorType": "NoMatchingError"},
+                  {"NextAction": "horizon-q-return", "ErrorType": "NoMatchingCondition"}
                 ],
                 "Conditions": []
               }
             },
             {
-              "Identifier": "horizon-agent-return",
+              "Identifier": "horizon-q-return",
               "Type": "Compare",
               "Parameters": {
                 "ComparisonValue": "$.Lex.SessionAttributes.Tool"
@@ -512,7 +425,7 @@ Resources:
     Properties:
       InstanceArn: !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}
       Name: !Sub Horizon Residential Text Test - ${EnvironmentName}
-      Description: CloudFormation-managed chat flow for testing Lex fulfillment and case creation without a phone call.
+      Description: CloudFormation-managed Connect/Q text flow for case-path testing without a phone call.
       Type: CONTACT_FLOW
       State: ACTIVE
       Content: !Sub |
@@ -590,7 +503,7 @@ Resources:
                 "Text": "$.External.scheduledMessage"
               },
               "Transitions": {
-                "NextAction": "horizon-chat-lex-agent",
+                "NextAction": "horizon-chat-q-agent",
                 "Errors": [{"NextAction": "horizon-chat-greeting", "ErrorType": "NoMatchingError"}],
                 "Conditions": []
               }
@@ -602,13 +515,13 @@ Resources:
                 "Text": "This is the Horizon Residential home warranty test. Describe the repair or household equipment problem you need help with."
               },
               "Transitions": {
-                "NextAction": "horizon-chat-lex-agent",
+                "NextAction": "horizon-chat-q-agent",
                 "Errors": [{"NextAction": "horizon-chat-disconnect", "ErrorType": "NoMatchingError"}],
                 "Conditions": []
               }
             },
             {
-              "Identifier": "horizon-chat-lex-agent",
+              "Identifier": "horizon-chat-q-agent",
               "Type": "ConnectParticipantWithLexBot",
               "Parameters": {
                 "Text": "Please describe the home repair or household equipment problem in one message.",
@@ -629,17 +542,17 @@ Resources:
                 }
               },
               "Transitions": {
-                "NextAction": "horizon-chat-agent-return",
+                "NextAction": "horizon-chat-q-return",
                 "Errors": [
                   {"NextAction": "horizon-chat-fallback", "ErrorType": "InputTimeLimitExceeded"},
-                  {"NextAction": "horizon-chat-agent-return", "ErrorType": "NoMatchingError"},
-                  {"NextAction": "horizon-chat-agent-return", "ErrorType": "NoMatchingCondition"}
+                  {"NextAction": "horizon-chat-q-return", "ErrorType": "NoMatchingError"},
+                  {"NextAction": "horizon-chat-q-return", "ErrorType": "NoMatchingCondition"}
                 ],
                 "Conditions": []
               }
             },
             {
-              "Identifier": "horizon-chat-agent-return",
+              "Identifier": "horizon-chat-q-return",
               "Type": "Compare",
               "Parameters": {
                 "ComparisonValue": "$.Lex.SessionAttributes.Tool"
@@ -884,15 +797,13 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub horizon-${EnvironmentName}-voice-agent
-      Description: Connect entry metadata lookup; the Lex alias has no conversational Lambda code hook.
+      Description: Connect entry metadata lookup and trusted Case writer; conversation stays in Connect/Q.
       CodeUri: ../../..
       Handler: integrations.voice_agent.handler
       Runtime: python3.12
       Architectures: [arm64]
       Timeout: 240
       MemorySize: 512
-      Layers:
-        - '{{resolve:ssm:/aws/service/aws-appconfig/lambda-extension/arm64/latest}}'
       Policies:
         - AWSLambdaBasicExecutionRole
         - Version: '2012-10-17'
@@ -917,52 +828,12 @@ Resources:
               Resource: !Sub arn:${AWS::Partition}:profile:${AWS::Region}:${AWS::AccountId}:domains/${HorizonCustomerProfilesDomain}
             - Effect: Allow
               Action:
-                - bedrock-agentcore:InvokeHarness
-                - bedrock-agentcore:InvokeAgentRuntime
-              Resource:
-                - !If
-                  - HasAgentCoreHarness
-                  - !Ref AgentCoreHarnessArn
-                  - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:harness/*
-                - !If
-                  - HasKnowledgeAgentCoreHarness
-                  - !Ref KnowledgeAgentCoreHarnessArn
-                  - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:harness/*
-                - !If
-                  - HasKnowledgeAgentCoreAgentHarness
-                  - !Ref KnowledgeAgentCoreAgentHarnessArn
-                  - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:harness/*
-            - Effect: Allow
-              Action: bedrock:Retrieve
-              Resource: !If
-                - HasKnowledgeBase
-                - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:knowledge-base/${KnowledgeBaseId}
-                - '*'
-            - Effect: Allow
-              Action:
-                - appconfig:StartConfigurationSession
-                - appconfig:GetLatestConfiguration
-              Resource: '*'
-            - Effect: Allow
-              Action:
                 - lambda:InvokeFunction
                 - lambda:InvokeFunctionUrl
               Resource: !If
                 - HasPropertyApiFunctionArn
                 - !Ref PropertyApiFunctionArn
                 - !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:horizon-${EnvironmentName}-property-api
-            - Effect: Allow
-              Action: bedrock:GetPrompt
-              Resource: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:prompt/*
-            - Effect: Allow
-              Action:
-                - dynamodb:GetItem
-                - dynamodb:PutItem
-                - dynamodb:DeleteItem
-              Resource: !If
-                - HasKnowledgeSessionTable
-                - !Ref KnowledgeSessionTableArn
-                - '*'
       Environment:
         Variables:
           AWS_ACCOUNT_ID: !Ref AWS::AccountId
@@ -973,30 +844,6 @@ Resources:
           HORIZON_CASES_DOMAIN_ID: !GetAtt HorizonCasesDomain.DomainId
           HORIZON_MAINTENANCE_TEMPLATE_ID: !GetAtt HorizonMaintenanceTemplate.TemplateId
           HORIZON_PROFILES_DOMAIN_NAME: !Ref HorizonCustomerProfilesDomain
-          HORIZON_AGENTCORE_HARNESS_ARN: !Ref AgentCoreHarnessArn
-          HORIZON_KNOWLEDGE_AGENTCORE_HARNESS_ARN: !Ref KnowledgeAgentCoreHarnessArn
-          HORIZON_KNOWLEDGE_AGENTCORE_AGENT_HARNESS_ARN: !Ref KnowledgeAgentCoreAgentHarnessArn
-          HORIZON_KNOWLEDGE_BASE_ID: !Ref KnowledgeBaseId
-          HORIZON_KNOWLEDGE_SESSION_TABLE_NAME: !Ref KnowledgeSessionTableName
-          HORIZON_KNOWLEDGE_AGENT_MODE: bounded
-          HORIZON_CONVERSATION_MODE: connect_nova_sonic
-          HORIZON_CONVERSATION_MODE_APPCONFIG_PATH: !If
-            - HasKnowledgeAgentAppConfig
-            - !Sub /applications/${AppConfigApplicationId}/environments/${AppConfigEnvironmentId}/configurations/${KnowledgeAgentConfigProfileId}
-            - ''
-          HORIZON_KNOWLEDGE_AGENT_APPCONFIG_PATH: !If
-            - HasKnowledgeAgentAppConfig
-            - !Sub /applications/${AppConfigApplicationId}/environments/${AppConfigEnvironmentId}/configurations/${KnowledgeAgentConfigProfileId}
-            - ''
-          HORIZON_PROMPT_APPCONFIG_PATH: !Ref PromptConfigPath
-          AWS_APPCONFIG_EXTENSION_PREFETCH_LIST: !If
-            - HasKnowledgeAgentAppConfig
-            - !Sub ${AppConfigApplicationId}:${AppConfigEnvironmentId}:${KnowledgeAgentConfigProfileId}
-            - ''
-          HORIZON_MAINTENANCE_TRIAGE_PROMPT_ARN: !Ref MaintenanceTriagePromptArn
-          HORIZON_KNOWLEDGE_INTAKE_PROMPT_ARN: !Ref KnowledgeIntakePromptArn
-          HORIZON_KNOWLEDGE_SYNTHESIS_PROMPT_ARN: !Ref KnowledgeSynthesisPromptArn
-          HORIZON_KNOWLEDGE_AGENT_PROMPT_ARN: !Ref KnowledgeAgentPromptArn
           HORIZON_CASE_ISSUE_CATEGORY_FIELD_ID: !GetAtt HorizonIssueCategory.FieldId
           HORIZON_CASE_ISSUE_DESCRIPTION_FIELD_ID: !GetAtt HorizonIssueDescription.FieldId
           HORIZON_CASE_URGENCY_FIELD_ID: !GetAtt HorizonUrgency.FieldId

@@ -2,8 +2,8 @@ from types import SimpleNamespace
 
 from agentcore import PropertyToolCatalog, ToolContext
 from agentcore import lambda_target
+from agentcore.knowledge import KnowledgeCandidate
 from contracts.models import AuthorizationTier
-from integrations.knowledge_agent import KnowledgeCandidate
 from property_system.fixtures import build_seed_store
 
 

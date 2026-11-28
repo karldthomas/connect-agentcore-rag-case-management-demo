@@ -216,8 +216,7 @@ def dashboard(principal: Principal | None = Depends(require_http_auth)) -> dict[
         },
         "agentcore": {
             "gateway_arn": os.environ.get("HORIZON_AGENTCORE_GATEWAY_ARN", "local-gateway"),
-            "harness_arn": os.environ.get("HORIZON_AGENTCORE_HARNESS_ARN", "local-harness"),
-            "mode": "bounded tool orchestration",
+            "mode": "native Connect/Nova Sonic with Q in Connect",
         },
         "work_orders": _dashboard_work_orders(),
         "recent_events": [

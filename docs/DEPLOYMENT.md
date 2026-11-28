@@ -20,11 +20,50 @@ python3 -m pytest -q
 ~~~
 
 The `06-connect-config` CloudFormation stack owns the inbound contact flow and
-configures both pieces of the `connect_nova_sonic` path: the Nova-compatible
-`Set voice` action and the Lex `en_US` locale's native
+configures the native speech-to-speech path: the Nova-compatible `Set voice`
+action and the Lex `en_US` locale's native
 `UnifiedSpeechSettings`. The stack defaults to the active
 `amazon.nova-2-sonic-v1:0` Bedrock foundation model, so no manual Connect
 Customer bot edit is required after deployment.
+
+## Deployed integration contract
+
+The current deployment uses the native Connect Customer orchestration agent with
+Nova Sonic. These files are the source of truth for the deployed integration:
+
+| Concern | Source of truth | Deployed contract |
+| --- | --- | --- |
+| AgentCore Gateway and policy | [`infrastructure/cloudformation/stacks/05-agentcore.yaml`](../infrastructure/cloudformation/stacks/05-agentcore.yaml), [`agentcore/`](../agentcore/) | Read-only MCP tool `search_knowledge_base`, backed by a Lambda target that retrieves from the Bedrock Knowledge Base. |
+| Connect AI and MCP integration | [`infrastructure/cloudformation/stacks/05-connect-ai.yaml`](../infrastructure/cloudformation/stacks/05-connect-ai.yaml) | Registers the Gateway MCP application and grants the orchestration agent access to `search_knowledge_base`. |
+| Contact flow and speech configuration | [`infrastructure/cloudformation/stacks/06-connect-config.yaml`](../infrastructure/cloudformation/stacks/06-connect-config.yaml), [`connect/flows/horizon-inbound.json`](../connect/flows/horizon-inbound.json) | Configures `AMAZON.QInConnectIntent`, Nova Sonic `UnifiedSpeechSettings`, Return-to-Control routing, and Connect Cases. |
+| Case fulfillment | [`integrations/voice_agent.py`](../integrations/voice_agent.py) | Validates the trusted Connect action, resolves resident context, and creates or updates the owning Connect Case. |
+
+The deployed Connect Customer agent has three Return-to-Control actions:
+
+- `Complete` ends a resolved conversation without a Case write.
+- `Escalate` returns control to the flow for transfer to a human representative.
+- `CreateMaintenanceCase` is available only after the resident explicitly confirms
+  a concrete maintenance request. The flow passes its validated arguments to the
+  application Case writer; it is not a direct MCP write tool.
+
+`search_knowledge_base` is read-only. Its full Connect MCP tool identifier is
+`gateway_${AgentCoreGatewayId}__horizonknowledgetools___search_knowledge_base`.
+It must not be used as evidence that a resident is authorized to access or
+modify a business record.
+
+Amazon Connect Cases are the durable source of truth for maintenance work
+orders. The [`property_system/`](../property_system/) package supplies synthetic
+resident, property, lease, and domain context; it is not a second durable Case
+or work-order store. Shared models and serialization live in
+[`contracts/`](../contracts/).
+
+Case creation and callback handling are retry-safe. The application searches for
+an active Case for the authorized resident before creating a new one. A matching
+active Case keeps the same Case ID, appends an idempotent Case comment, and
+attaches the current Connect contact when needed. A new Case uses an idempotency
+client token, and comment markers prevent duplicate follow-up comments. An
+unknown alternate callback number starts a separate Case history rather than
+silently appending to an existing Case.
 
 Use --stack or --from only for a targeted retry after checking the saved
 deployment context and dependency outputs. Do not deploy, claim phone numbers,

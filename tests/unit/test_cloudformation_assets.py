@@ -69,7 +69,7 @@ def test_horizon_flow_asset_is_valid_connect_flow() -> None:
     assert lex_action["Parameters"]["LexSessionAttributes"]["phoneNumber"] == "$.CustomerEndpoint.Address"
     q_session = next(action for action in payload["Actions"] if action["Identifier"] == "horizon-create-q-session")
     assert q_session["Type"] == "CreateWisdomSession"
-    q_return = next(action for action in payload["Actions"] if action["Identifier"] == "horizon-agent-return")
+    q_return = next(action for action in payload["Actions"] if action["Identifier"] == "horizon-q-return")
     assert q_return["Parameters"]["ComparisonValue"] == "$.Lex.SessionAttributes.Tool"
     q_return_operands = {
         condition["Condition"]["Operands"][0]
@@ -85,10 +85,7 @@ def test_horizon_flow_asset_is_valid_connect_flow() -> None:
     case_result = next(action for action in payload["Actions"] if action["Identifier"] == "horizon-case-result")
     assert case_result["Parameters"]["ComparisonValue"] == "$.External.caseCreated"
     assert any(action["Type"] == "InvokeLambdaFunction" for action in payload["Actions"])
-    selector = next(
-        action for action in payload["Actions"] if action["Identifier"] == "horizon-select-conversation-mode"
-    )
-    assert selector["Parameters"]["ComparisonValue"] == "$.External.conversationMode"
+    assert not any(action["Identifier"] == "horizon-select-conversation-mode" for action in payload["Actions"])
     nova_voice = next(
         action for action in payload["Actions"] if action["Identifier"] == "horizon-nova-sonic-voice"
     )
@@ -183,10 +180,9 @@ def test_connect_cases_stack_declares_native_resources() -> None:
         "PostContact",
         "AutomatedInteraction",
     ]
-    mode_selector = next(
-        action for action in voice_content["Actions"] if action["Identifier"] == "horizon-select-conversation-mode"
+    assert not any(
+        action["Identifier"] == "horizon-select-conversation-mode" for action in voice_content["Actions"]
     )
-    assert mode_selector["Parameters"]["ComparisonValue"] == "$.External.conversationMode"
     nova_voice = next(
         action for action in voice_content["Actions"] if action["Identifier"] == "horizon-nova-sonic-voice"
     )
@@ -204,7 +200,7 @@ def test_connect_cases_stack_declares_native_resources() -> None:
     assert q_session_store["Type"] == "UpdateContactData"
     assert q_session_store["Parameters"]["WisdomSessionArn"] == "$.Wisdom.SessionArn"
     agent_return = next(
-        action for action in voice_content["Actions"] if action["Identifier"] == "horizon-agent-return"
+        action for action in voice_content["Actions"] if action["Identifier"] == "horizon-q-return"
     )
     assert agent_return["Parameters"]["ComparisonValue"] == "$.Lex.SessionAttributes.Tool"
     assert {condition["Condition"]["Operands"][0] for condition in agent_return["Transitions"]["Conditions"]} >= {
@@ -254,7 +250,7 @@ def test_connect_cases_stack_declares_native_resources() -> None:
     )
     assert text_q_session["Type"] == "CreateWisdomSession"
     text_agent_return = next(
-        action for action in text_content["Actions"] if action["Identifier"] == "horizon-chat-agent-return"
+        action for action in text_content["Actions"] if action["Identifier"] == "horizon-chat-q-return"
     )
     assert text_agent_return["Parameters"]["ComparisonValue"] == "$.Lex.SessionAttributes.Tool"
     chat_case_create = next(
@@ -269,47 +265,22 @@ def test_connect_cases_stack_declares_native_resources() -> None:
     assert environment["HORIZON_CASE_TECHNICIAN_FIELD_ID"] == "HorizonTechnician.FieldId"
     assert environment["HORIZON_CASE_CALLBACK_PHONE_FIELD_ID"] == "HorizonCallbackPhone.FieldId"
     assert environment["HORIZON_PROPERTY_API_AUTH"] == "aws_iam"
-    assert len(template["Conditions"]["HasManagedPrompts"]) == 4
+    assert "HasManagedPrompts" not in template["Conditions"]
     lex_association = template["Resources"]["HorizonLexBotIntegration"]
     assert lex_association["Type"] == "AWS::Connect::IntegrationAssociation"
     assert lex_association["Properties"]["IntegrationType"] == "LEX_BOT"
 
 
-def test_knowledge_session_state_and_llm_route_are_declared() -> None:
+def test_legacy_conversation_configuration_is_removed() -> None:
     state_template = yaml.load(
         (ROOT / "infrastructure/cloudformation/stacks/01-state.yaml").read_text(),
         Loader=CloudFormationLoader,
     )
-    session_table = state_template["Resources"]["HorizonKnowledgeSessionTable"]
-    assert session_table["Type"] == "AWS::DynamoDB::Table"
-    assert session_table["Properties"]["KeySchema"] == [{"AttributeName": "SessionId", "KeyType": "HASH"}]
-    assert session_table["Properties"]["TimeToLiveSpecification"] == {
-        "AttributeName": "ExpiresAt",
-        "Enabled": True,
-    }
-    assert state_template["Outputs"]["KnowledgeSessionTableName"]["Value"] == "HorizonKnowledgeSessionTable"
-    appconfig_resources = state_template["Resources"]
-    assert appconfig_resources["HorizonAppConfigApplication"]["Type"] == "AWS::AppConfig::Application"
-    assert appconfig_resources["HorizonAppConfigEnvironment"]["Type"] == "AWS::AppConfig::Environment"
-    profile = appconfig_resources["HorizonKnowledgeAgentConfigProfile"]
-    assert profile["Type"] == "AWS::AppConfig::ConfigurationProfile"
-    assert profile["Properties"]["Type"] == "AWS.AppConfig.FeatureFlags"
-    hosted_content = json.loads(
-        appconfig_resources["HorizonKnowledgeAgentConfigVersion"]["Properties"]["Content"]
+    assert not any("AppConfig" in name or "KnowledgeSession" in name for name in state_template["Resources"])
+    assert not any(
+        name.startswith("AppConfig") or name.startswith("KnowledgeAgentConfig") or name.startswith("KnowledgeSession")
+        for name in state_template["Outputs"]
     )
-    mode_attribute = hosted_content["flags"]["horizon_conversation_mode"]["attributes"]["mode"]
-    assert mode_attribute["constraints"] == {
-        "type": "string",
-        "enum": ["lex_bounded", "lex_agent", "connect_nova_sonic"],
-    }
-    assert hosted_content["values"]["horizon_knowledge_true_agent"]["enabled"] is False
-    assert hosted_content["values"]["horizon_conversation_mode"] == {
-        "enabled": True,
-        "mode": "connect_nova_sonic",
-    }
-    assert appconfig_resources["HorizonKnowledgeAgentConfigDeployment"]["Type"] == "AWS::AppConfig::Deployment"
-    assert state_template["Outputs"]["AppConfigApplicationId"]["Value"] == "HorizonAppConfigApplication"
-    assert state_template["Outputs"]["KnowledgeAgentConfigPath"]["Value"].startswith("/applications/")
 
     template = yaml.load(
         (ROOT / "infrastructure/cloudformation/stacks/06-connect-config.yaml").read_text(),
@@ -317,25 +288,15 @@ def test_knowledge_session_state_and_llm_route_are_declared() -> None:
     )
     function = template["Resources"]["HorizonVoiceAgentFunction"]
     environment = function["Properties"]["Environment"]["Variables"]
-    assert environment["HORIZON_KNOWLEDGE_BASE_ID"] == "KnowledgeBaseId"
-    assert environment["HORIZON_KNOWLEDGE_SESSION_TABLE_NAME"] == "KnowledgeSessionTableName"
-    assert environment["HORIZON_KNOWLEDGE_AGENTCORE_AGENT_HARNESS_ARN"] == "KnowledgeAgentCoreAgentHarnessArn"
-    assert environment["HORIZON_KNOWLEDGE_AGENT_MODE"] == "bounded"
-    assert environment["HORIZON_CONVERSATION_MODE"] == "connect_nova_sonic"
-    assert "HORIZON_KNOWLEDGE_AGENT_APPCONFIG_PATH" in environment
-    assert "HORIZON_CONVERSATION_MODE_APPCONFIG_PATH" in environment
-    assert environment["HORIZON_PROMPT_APPCONFIG_PATH"] == "PromptConfigPath"
-    assert environment["AWS_APPCONFIG_EXTENSION_PREFETCH_LIST"] == [
-        "HasKnowledgeAgentAppConfig",
-        "${AppConfigApplicationId}:${AppConfigEnvironmentId}:${KnowledgeAgentConfigProfileId}",
-        "",
-    ]
+    assert not any(
+        name.startswith("HORIZON_KNOWLEDGE_")
+        or name.startswith("HORIZON_CONVERSATION_")
+        or name.startswith("HORIZON_PROMPT_")
+        or name.startswith("AWS_APPCONFIG_")
+        for name in environment
+    )
     assert function["Properties"]["Architectures"] == ["arm64"]
-    assert "aws-appconfig/lambda-extension/arm64/latest" in function["Properties"]["Layers"][0]
-    assert environment["HORIZON_MAINTENANCE_TRIAGE_PROMPT_ARN"] == "MaintenanceTriagePromptArn"
-    assert environment["HORIZON_KNOWLEDGE_INTAKE_PROMPT_ARN"] == "KnowledgeIntakePromptArn"
-    assert environment["HORIZON_KNOWLEDGE_SYNTHESIS_PROMPT_ARN"] == "KnowledgeSynthesisPromptArn"
-    assert environment["HORIZON_KNOWLEDGE_AGENT_PROMPT_ARN"] == "KnowledgeAgentPromptArn"
+    assert "Layers" not in function["Properties"]
     policy_statements = [
         statement
         for policy in function["Properties"]["Policies"]
@@ -347,12 +308,10 @@ def test_knowledge_session_state_and_llm_route_are_declared() -> None:
         for statement in policy_statements
         for action in (statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]])
     }
-    assert "bedrock:Retrieve" in actions
-    assert {"appconfig:StartConfigurationSession", "appconfig:GetLatestConfiguration"} <= actions
-    assert "bedrock:GetPrompt" in actions
-    prompt_policy = next(statement for statement in policy_statements if statement["Action"] == "bedrock:GetPrompt")
-    assert prompt_policy["Resource"] == "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:prompt/*"
-    assert {"dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem"} <= actions
+    assert "bedrock:Retrieve" not in actions
+    assert not {"appconfig:StartConfigurationSession", "appconfig:GetLatestConfiguration"} & actions
+    assert "bedrock:GetPrompt" not in actions
+    assert not {"dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem"} & actions
     q_intent = next(
         intent
         for intent in template["Resources"]["HorizonVoiceAgentBot"]["Properties"]["BotLocales"][0]["Intents"]
@@ -514,165 +473,28 @@ def test_knowledge_stack_declares_s3_source_and_s3_vectors_bedrock_boundary() ->
     assert {"s3vectors:PutVectors", "s3vectors:QueryVectors", "s3vectors:GetIndex"} <= actions
 
 
-def test_agentcore_stack_separates_read_only_knowledge_and_maintenance_harnesses() -> None:
+def test_agentcore_stack_declares_only_native_knowledge_target() -> None:
     template = yaml.load(
         (ROOT / "infrastructure/cloudformation/stacks/05-agentcore.yaml").read_text(),
         Loader=CloudFormationLoader,
     )
-    prompt_template = yaml.load(
-        (ROOT / "infrastructure/cloudformation/stacks/05-prompts.yaml").read_text(),
-        Loader=CloudFormationLoader,
-    )
-    assert template["Parameters"]["FoundationModelId"]["Default"] == "amazon.nova-lite-v1:0"
-    assert template["Parameters"]["KnowledgeBaseId"]["Default"] == ""
+    assert "FoundationModelId" not in template["Parameters"]
     resources = template["Resources"]
-    resource_types = {resource["Type"] for resource in resources.values()}
-    assert "AWS::Bedrock::Prompt" not in resource_types
-    assert "AWS::Bedrock::PromptVersion" not in resource_types
-    prompt_resources = prompt_template["Resources"]
-    assert prompt_template["Parameters"]["FoundationModelId"]["Default"] == "amazon.nova-lite-v1:0"
-    assert prompt_resources["HorizonPromptConfigProfile"]["Type"] == "AWS::AppConfig::ConfigurationProfile"
-    assert prompt_resources["HorizonPromptConfigProfile"]["Properties"]["Type"] == "AWS.Freeform"
-    assert prompt_resources["HorizonPromptConfigDeployment"]["Type"] == "AWS::AppConfig::Deployment"
-    assert {resource["Type"] for resource in prompt_resources.values()} >= {
-        "AWS::Bedrock::Prompt",
-        "AWS::Bedrock::PromptVersion",
-    }
-    for prompt_name, version_name in (
-        ("HorizonMaintenanceTriagePrompt", "HorizonMaintenanceTriagePromptVersion"),
-        ("HorizonKnowledgeIntakePrompt", "HorizonKnowledgeIntakePromptVersion"),
-        ("HorizonKnowledgeSynthesisPrompt", "HorizonKnowledgeSynthesisPromptVersion"),
-        ("HorizonKnowledgeAgentPrompt", "HorizonKnowledgeAgentPromptVersion"),
-    ):
-        assert prompt_resources[prompt_name]["Properties"]["DefaultVariant"] == "Default"
-        assert prompt_resources[prompt_name]["Properties"]["Variants"][0]["TemplateType"] == "TEXT"
-        assert prompt_resources[version_name]["Properties"]["PromptArn"] == f"{prompt_name}.Arn"
-    intake_prompt = prompt_resources["HorizonKnowledgeIntakePrompt"]["Properties"]["Variants"][0]["TemplateConfiguration"]["Text"]["Text"]
-    assert "air conditioning" not in intake_prompt
-    assert "multipart question" in intake_prompt
-    assert "Inspect every clause" in intake_prompt
-    assert "do not by themselves authorize a Case offer" in intake_prompt
-    assert "usable topic, category, system, symptom, or service area" in intake_prompt
-    assert "multiple unspecified items or categories" in intake_prompt
-    assert "names only a broad" in intake_prompt
-    assert "MUST be CLARIFY" in intake_prompt
-    assert "This rule overrides the" in intake_prompt
-    assert "If and only if a concrete subject is present" in intake_prompt
-    assert "Mandatory decision order" in intake_prompt
-    assert "a one-word opening" in intake_prompt
-    assert "Any" in intake_prompt
-    assert "topic, category, system, symptom, or service area in that answer" in intake_prompt
-    synthesis_prompt = prompt_resources["HorizonKnowledgeSynthesisPrompt"]["Properties"]["Variants"][0]["TemplateConfiguration"]["Text"]["Text"]
-    assert "conversation stage is {{conversation_stage}}" in synthesis_prompt
-    assert "return CLARIFY with one" in synthesis_prompt
-    assert "prior retrieved evidence only" in synthesis_prompt
-    agent_prompt = prompt_resources["HorizonKnowledgeAgentPrompt"]["Properties"]["Variants"][0]["TemplateConfiguration"]["Text"]["Text"]
-    assert "conversation_stage" in agent_prompt
-    assert "do not call search_knowledge_base or any other" in agent_prompt
-    assert resources["HorizonAgentCoreKnowledgeHarnessRole"]["Type"] == "AWS::IAM::Role"
-    knowledge_role_actions = {
-        action
-        for statement in resources["HorizonAgentCoreKnowledgeHarnessRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
-        for action in (statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]])
-    }
-    assert "bedrock:InvokeModel" in knowledge_role_actions
-    assert "bedrock:InvokeModelWithResponseStream" in knowledge_role_actions
-    knowledge_model_resources = resources["HorizonAgentCoreKnowledgeHarnessRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"][0]["Resource"]
-    assert knowledge_model_resources == [
-        "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${FoundationModelId}",
-    ]
-    assert resources["HorizonAgentCoreKnowledgeHarness"]["Properties"]["Model"]["BedrockModelConfig"]["ModelId"] == (
-        "FoundationModelId"
-    )
-    assert {
-        "bedrock-agentcore:ListEvents",
-        "bedrock-agentcore:CreateEvent",
-        "bedrock-agentcore:RetrieveMemoryRecords",
-    } <= knowledge_role_actions
-    knowledge_harness = resources["HorizonAgentCoreKnowledgeHarness"]
-    assert knowledge_harness["Type"] == "AWS::BedrockAgentCore::Harness"
-    properties = knowledge_harness["Properties"]
-    assert "AllowedTools" not in properties
-    assert "Tools" not in properties
-    assert properties["MaxIterations"] == 1
-    assert properties["TimeoutSeconds"] == 30
-    agent_role = resources["HorizonAgentCoreKnowledgeAgentHarnessRole"]
-    assert agent_role["Type"] == "AWS::IAM::Role"
-    agent_memory = resources["HorizonAgentCoreKnowledgeAgentMemory"]
-    assert agent_memory["Properties"]["EventExpiryDuration"] == 3
-    agent_harness = resources["HorizonAgentCoreKnowledgeAgentHarness"]
-    assert agent_harness["Type"] == "AWS::BedrockAgentCore::Harness"
-    agent_properties = agent_harness["Properties"]
-    assert agent_properties["AllowedTools"] == [
-        "@horizonkb/horizonknowledgetools___search_knowledge_base"
-    ]
-    assert len(agent_properties["AllowedTools"][0]) <= 64
-    assert agent_properties["MaxIterations"] == 6
-    assert agent_properties["Model"]["BedrockModelConfig"]["Temperature"] == 0
-    assert agent_properties["Model"]["BedrockModelConfig"]["MaxTokens"] == 4096
-    assert agent_properties["Model"]["BedrockModelConfig"]["AdditionalParams"] == {
-        "additionalModelRequestFields": {"inferenceConfig": {"topK": 1}}
-    }
-    assert agent_properties["MaxTokens"] == 4096
-    assert agent_properties["Memory"]["AgentCoreMemoryConfiguration"]["Arn"] == (
-        "HorizonAgentCoreKnowledgeAgentMemory.MemoryArn"
-    )
-    agent_memory_actions = set(
-        agent_role["Properties"]["Policies"][0]["PolicyDocument"]["Statement"][2]["Action"]
-    )
-    assert {
-        "bedrock-agentcore:CreateEvent",
-        "bedrock-agentcore:DeleteEvent",
-        "bedrock-agentcore:GetEvent",
-        "bedrock-agentcore:ListEvents",
-        "bedrock-agentcore:RetrieveMemoryRecords",
-    } <= agent_memory_actions
+    assert "HorizonAgentCoreKnowledgeConnectTarget" in resources
+    assert "HorizonAgentCoreConnectTarget" not in resources
+    assert not any("Harness" in name or "Memory" in name for name in resources)
     knowledge_target = resources["HorizonAgentCoreKnowledgeConnectTarget"]
-    assert knowledge_target["Type"] == "AWS::BedrockAgentCore::GatewayTarget"
     knowledge_tool = knowledge_target["Properties"]["TargetConfiguration"]["Mcp"]["Lambda"]["ToolSchema"]["InlinePayload"][0]
     assert knowledge_tool["Name"] == "search_knowledge_base"
     target_policy = resources["HorizonAgentCoreTargetFunction"]["Properties"]["Policies"][1]["Statement"][0]
     assert target_policy["Action"] == "bedrock:Retrieve"
-    gateway_role_statements = resources["HorizonAgentCoreGatewayRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
-    policy_engine_authorization = next(
-        statement
-        for statement in gateway_role_statements
-        if set(statement["Action"]) == {
-            "bedrock-agentcore:AuthorizeAction",
-            "bedrock-agentcore:PartiallyAuthorizeActions",
-        }
-    )
-    assert policy_engine_authorization["Resource"] == [
-        "HorizonAgentCorePolicyEngine.PolicyEngineArn",
-        "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:gateway/*",
-    ]
-    assert template["Outputs"]["KnowledgeHarnessArn"]["Value"] == "HorizonAgentCoreKnowledgeHarness.Arn"
-    assert template["Outputs"]["GatewayUrl"]["Value"] == "HorizonAgentCoreConnectGateway.GatewayUrl"
     gateway = resources["HorizonAgentCoreConnectGateway"]["Properties"]
     assert gateway["AuthorizerType"] == "CUSTOM_JWT"
-    assert gateway["ProtocolConfiguration"]["Mcp"]["SupportedVersions"] == [
-        "2025-03-26",
-        "2025-06-18",
-        "2025-11-25",
-    ]
     assert gateway["AuthorizerConfiguration"]["CustomJWTAuthorizer"]["DiscoveryUrl"] == (
         "https://${ConnectInstanceAlias}.my.connect.aws/.well-known/openid-configuration"
     )
-    assert gateway["AuthorizerConfiguration"]["CustomJWTAuthorizer"]["AllowedAudience"] == [
-        "ConnectMcpIntegrationIdentifier"
-    ]
-    assert template["Parameters"]["ConnectInstanceAlias"]["Type"] == "String"
-    assert template["Parameters"]["ConnectMcpIntegrationIdentifier"]["Type"] == "String"
+    assert template["Outputs"]["GatewayUrl"]["Value"] == "HorizonAgentCoreConnectGateway.GatewayUrl"
     assert template["Outputs"]["KnowledgeGatewayTargetId"]["Value"] == "HorizonAgentCoreKnowledgeConnectTarget.TargetId"
-    assert template["Outputs"]["KnowledgeAgentHarnessArn"]["Value"] == "HorizonAgentCoreKnowledgeAgentHarness.Arn"
-    assert prompt_template["Outputs"]["MaintenanceTriagePromptArn"]["Value"] == "HorizonMaintenanceTriagePromptVersion"
-    assert prompt_template["Outputs"]["KnowledgeIntakePromptArn"]["Value"] == "HorizonKnowledgeIntakePromptVersion"
-    assert prompt_template["Outputs"]["KnowledgeSynthesisPromptArn"]["Value"] == "HorizonKnowledgeSynthesisPromptVersion"
-    assert prompt_template["Outputs"]["PromptConfigPath"]["Value"].startswith("/applications/")
-
-    maintenance = resources["HorizonAgentCoreHarness"]["Properties"]
-    assert maintenance["AllowedTools"] == ["@horizon-property-tools"]
-    assert maintenance["Memory"]["AgentCoreMemoryConfiguration"]["Arn"] == "HorizonAgentCoreMemory.MemoryArn"
 
 
 def test_application_stack_declares_read_only_case_media_boundary() -> None:

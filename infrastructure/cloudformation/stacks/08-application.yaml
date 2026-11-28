@@ -21,8 +21,6 @@ Parameters:
     Default: http://localhost:3000/
     Description: Browser callback and logout URL for the Cognito managed login flow.
   AgentCoreGatewayArn: {Type: String, Default: ''}
-  AgentCoreHarnessArn: {Type: String, Default: ''}
-  AgentCoreMemoryArn: {Type: String, Default: ''}
 
 Conditions:
   HasConnectMediaBucket: !Not [!Equals [!Ref ConnectMediaBucketArn, '']]
@@ -124,13 +122,6 @@ Resources:
       Policies:
         - AWSLambdaBasicExecutionRole
         - Statement:
-            - Sid: InvokeBoundedAgentCore
-              Effect: Allow
-              Action:
-                - bedrock-agentcore:InvokeHarness
-                - bedrock-agentcore:InvokeGateway
-              Resource: '*'
-        - Statement:
             - Sid: ReadCasesAndRelatedContacts
               Effect: Allow
               Action:
@@ -182,8 +173,6 @@ Resources:
           HORIZON_MEDIA_URL_TTL_SECONDS: '300'
           HORIZON_CONNECT_MEDIA_BUCKET_ARN: !Ref ConnectMediaBucketArn
           HORIZON_AGENTCORE_GATEWAY_ARN: !Ref AgentCoreGatewayArn
-          HORIZON_AGENTCORE_HARNESS_ARN: !Ref AgentCoreHarnessArn
-          HORIZON_AGENTCORE_MEMORY_ARN: !Ref AgentCoreMemoryArn
           HORIZON_AUTH_REQUIRED: 'true'
           HORIZON_COGNITO_USER_POOL_ID: !Ref HorizonUserPool
           HORIZON_COGNITO_CLIENT_ID: !Ref HorizonUserPoolClient
