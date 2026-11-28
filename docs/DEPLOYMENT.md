@@ -26,6 +26,24 @@ action and the Lex `en_US` locale's native
 `amazon.nova-2-sonic-v1:0` Bedrock foundation model, so no manual Connect
 Customer bot edit is required after deployment.
 
+## Configuration sequence
+
+The deployment and Connect integration are configured in this order:
+
+1. Deploy the backend Lambda function.
+2. Create the AgentCore Gateway.
+3. Register the Lambda function as a Gateway target.
+4. Define the MCP tools and their input schemas.
+5. Configure Gateway authentication and policy enforcement.
+6. Register the Gateway endpoint through AWS AppIntegrations.
+7. Configure the Connect assistant and AI agent to use the MCP integration.
+8. Grant the required permissions through the AI agent security profile.
+9. Associate the assistant with the Connect contact flow.
+
+Deployment can provision billable AWS resources and modify an existing Amazon
+Connect environment. Review the target account, region, resource configuration,
+and permissions before proceeding.
+
 ## Deployed integration contract
 
 The current deployment uses the native Connect Customer orchestration agent with
@@ -82,8 +100,19 @@ ingestion is not complete. After `08-application`, it reads
 URL, with a trailing slash, is registered for both callback and logout. Both
 steps are retry-safe and no-op when their desired state is already present.
 
-After an authorized live deployment, verify CloudFormation completion, the
-application health path, Cognito configuration, and the text create-then-
-callback scenario. The scenario must keep the same Case for a same-number
-callback, while an unknown alternate callback number must create a separate
-Case history.
+## Post-deployment verification
+
+After an authorized live deployment, verify:
+
+- CloudFormation completes successfully and the application health path responds.
+- Cognito contains the final application Function URL for callback and logout.
+- The AgentCore Gateway endpoint is registered with Connect.
+- The Gateway target exposes `search_knowledge_base`.
+- The Connect AI agent can access the MCP integration through its security profile.
+- The Gateway accepts JWTs issued for the configured integration.
+- Cedar policies permit the intended tool operations.
+- The Lambda execution role can retrieve information from the Knowledge Base.
+- A resident receives an answer based on retrieved documentation.
+- A confirmed maintenance request creates or updates a Connect Case.
+- Authorization failures and service errors follow the configured escalation paths.
+- The text create-then-callback scenario keeps the same Case for a same-number callback, while an unknown alternate callback number creates a separate Case history.

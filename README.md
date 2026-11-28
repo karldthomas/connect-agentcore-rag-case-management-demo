@@ -226,20 +226,6 @@ flowchart TB
     target --> lambda[Lambda Function]
 ```
 
-The configuration sequence consists of:
-
-1. Deploying the backend Lambda function.
-2. Creating the AgentCore Gateway.
-3. Registering the Lambda function as a Gateway target.
-4. Defining the MCP tools and their input schemas.
-5. Configuring Gateway authentication and policy enforcement.
-6. Registering the Gateway endpoint through AWS AppIntegrations.
-7. Configuring the Connect assistant and AI agent to use the MCP integration.
-8. Granting the required permissions through the AI agent security profile.
-9. Associating the assistant with the Connect contact flow.
-
-The repository's CloudFormation templates provision the infrastructure and integration resources. Deployment instructions are available in [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
-
 ### Tool discovery
 
 MCP defines a `tools/list` operation for discovering available tools and a `tools/call` operation for invoking a specific tool.
@@ -335,36 +321,72 @@ Horizon Residential uses Amazon Bedrock Knowledge Bases to provide property mana
 
 The Knowledge Base contains demonstration documentation relevant to residential property management. The retrieval Lambda function calls the Bedrock `Retrieve` API and returns the search results to Q in Connect through AgentCore Gateway.
 
+### RAG and clarification behavior
+
+The deployed conversation uses retrieval-augmented generation (RAG). Q in Connect owns the conversation, while `search_knowledge_base` supplies evidence for factual answers. The model does not receive direct access to the Knowledge Base or to Connect Case APIs.
+
+The flowchart below describes the complete RAG path. It includes the clarification branch before retrieval, the authenticated evidence lookup, and the separate maintenance branch after the answer.
+
+```mermaid
+flowchart TD
+    start[Resident turn] --> intent{Request clear?}
+    intent -->|No: broad term| broad[Ask one contextual follow-up]
+    intent -->|No: issue named, goal missing| goal[Ask whether the resident wants guidance or a repair request]
+    broad --> clarified[Resident clarifies]
+    goal --> clarified
+    clarified --> intent
+    intent -->|Emergency or human requested| escalate[Return to Connect for escalation]
+    intent -->|Factual guidance| expand[Identify distinct information needs]
+    expand -->|Single need| query1[Create one standalone query]
+    expand -->|Multiple needs| queryN[Create one standalone query per need]
+    query1 --> search[Invoke search_knowledge_base once per query]
+    queryN --> search
+    search --> gateway[AgentCore Gateway]
+    gateway --> checks{JWT and Cedar checks pass?}
+    checks -->|No| unavailable[Do not bypass; explain or escalate]
+    checks -->|Yes| retrieve[Lambda calls Bedrock Retrieve for each query]
+    retrieve --> collect[Collect evidence by information need]
+    collect --> evidence{Relevant evidence for every need?}
+    evidence -->|No| unavailable
+    evidence -->|Yes| answer[Answer every need from retrieved evidence]
+    answer --> action{Resident wants a repair request?}
+    action -->|No| complete[Complete conversation]
+    action -->|Yes| confirm[Collect issue details and ask for explicit confirmation]
+    confirm --> confirmed{Resident confirms?}
+    confirmed -->|No or unclear| clarifyConfirm[Close or ask a short yes-or-no clarification]
+    confirmed -->|Yes| case[Invoke CreateMaintenanceCase through Connect]
+```
+
+Read the flow from top to bottom:
+
+1. A broad term such as “maintenance” leads to one contextual follow-up, such as “What maintenance issue would you like help with today?” A named system or issue without a stated goal leads to a question about whether the resident wants guidance or wants to report a repair. The agent asks one question at a time and does not retrieve information until the topic and requested action are clear.
+2. A clear factual question enters the RAG path. Q in Connect identifies the distinct information needs. A simple question produces one standalone query; a multipart question produces one standalone query per need. Each query becomes a separate `search_knowledge_base` MCP call. AgentCore validates every request and its Cedar policy, then the Lambda target calls Bedrock `Retrieve` for each query.
+3. Returned documents are untrusted reference material. The orchestration layer collects evidence for each information need and uses it to generate an answer that covers the complete question. When evidence is missing or insufficient for a need, the agent says that information could not be verified and offers a human representative.
+4. A factual answer ends the conversation without a Case write. If the resident wants to report a repair, the agent collects a concrete issue description and asks for explicit confirmation before invoking `CreateMaintenanceCase` through Connect return-to-control. Emergency situations, an explicit request for a human, and unavailable account-specific actions follow the escalation branch.
+
+### Multipart questions and query expansion
+
+A multipart question contains several independent information needs. Query expansion is an orchestration step: the agent preserves the resident's complete request, derives standalone retrieval queries, and calls the same read-only MCP tool once for each query. The tool accepts one `query` string per call, so each expanded query follows the same JWT, Cedar, Lambda, and Bedrock `Retrieve` path shown in the flowchart.
+
+For example:
+
+> My air conditioner is not cooling. What can I safely check, is repair covered, and how long does service take?
+
+The orchestration layer can expand that turn into these retrieval requests:
+
+| Information need | Standalone retrieval query |
+| --- | --- |
+| Safe troubleshooting | What can a resident safely check when an air conditioner is not cooling? |
+| Coverage | Is air-conditioner repair covered under the maintenance policy? |
+| Service timing | What is the typical timing for air-conditioner service? |
+
+The resulting evidence is associated with the corresponding information need before Q in Connect generates the response. If the same turn also contains a conditional request for an inspection or repair, the agent preserves that action in the conversation and asks for explicit Case confirmation after answering the factual questions.
+
 Consider a resident asking:
 
 > What is the procedure for requesting an additional parking permit?
 
-Q in Connect determines that the question requires property management guidance and invokes the knowledge retrieval tool.
-
-```mermaid
-sequenceDiagram
-    participant R as Resident
-    participant C as Amazon Connect
-    participant Q as Q in Connect
-    participant G as AgentCore Gateway
-    participant P as Policy Engine
-    participant L as Lambda
-    participant K as Bedrock Knowledge Base
-
-    R->>C: Ask about parking permits
-    C->>Q: Process resident question
-    Q->>G: Invoke knowledge retrieval tool
-    G->>G: Validate JWT
-    G->>P: Evaluate tool authorization
-    P-->>G: Permit
-    G->>L: Invoke Gateway target
-    L->>K: Retrieve relevant documentation
-    K-->>L: Search results
-    L-->>G: Tool response
-    G-->>Q: Retrieved guidance
-    Q-->>C: Generate answer
-    C-->>R: Spoken response
-```
+This is a clear factual question, so Q in Connect invokes `search_knowledge_base` before answering.
 
 The retrieval operation does not modify resident records or create a case.
 
@@ -393,27 +415,26 @@ Horizon Residential uses Q in Connect to collect the information required for a 
 The contact flow invokes the application service responsible for validating and creating the maintenance case.
 
 ```mermaid
-sequenceDiagram
-    participant R as Resident
-    participant C as Amazon Connect
-    participant Q as Q in Connect
-    participant A as Application Service
-    participant S as Connect Cases
-
-    R->>C: Report a maintenance issue
-    C->>Q: Start maintenance conversation
-    Q-->>R: Request issue details
-    R->>Q: Provide details
-    Q-->>R: Confirm maintenance request
-    R->>Q: Confirm
-    Q->>C: Return maintenance action
-    C->>A: Submit maintenance request
-    A->>A: Validate identity and authorization
-    A->>A: Check idempotency
-    A->>S: Create or update case
-    S-->>A: Case ID
-    A-->>C: Operation result
-    C-->>R: Confirm case creation
+flowchart TD
+    start[Resident reports a maintenance issue] --> connect[Amazon Connect]
+    connect --> q[Q in Connect]
+    q --> details[Collect a concrete issue description]
+    details --> emergency{Emergency or unsafe situation?}
+    emergency -->|Yes| transfer[Return to Connect for human escalation]
+    emergency -->|No| confirm[Ask for explicit Case confirmation]
+    confirm --> confirmed{Resident confirms?}
+    confirmed -->|No or unclear| clarification[Close or ask a short yes-or-no clarification]
+    confirmed -->|Yes| action[CreateMaintenanceCase return-to-control action]
+    action --> app[Application Service]
+    app --> authorized{Identity and authorization valid?}
+    authorized -->|No| transfer
+    authorized -->|Yes| existing{Active Case or repeated request?}
+    existing -->|Yes| update[Append idempotent Case comment and related contact]
+    existing -->|No| create[Create Connect Case with idempotency token]
+    update --> result[Return Case result to Connect]
+    create --> result
+    result -->|Success| response[Confirm the maintenance result]
+    result -->|Failure| transfer
 ```
 
 The application service validates the contact context, resident identity, required fields, authorization, and idempotency before creating or updating a case.
@@ -565,33 +586,9 @@ Local tests validate application behavior and deployment contracts. Testing the 
 
 ## 13. Deployment
 
-The infrastructure is organized into ordered CloudFormation stacks.
-
-Review the deployment plan before applying infrastructure changes:
-
-```bash
-./deploy-all.sh --plan
-```
-
-Supply the AWS profile, region, Connect identifiers, and release ID explicitly when deploying.
-
-Deployment can provision billable AWS resources and modify an existing Amazon Connect environment. Review the target account, region, resource configuration, and permissions before proceeding.
-
-See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for deployment prerequisites, configuration parameters, and stack instructions.
-
-### Integration verification
-
-After deployment, verify the following:
-
-- The AgentCore Gateway endpoint is registered with Connect.
-- The Gateway target exposes the expected MCP tools.
-- The Connect AI agent has permission to access the MCP integration.
-- The Gateway accepts JWTs issued for the configured integration.
-- Cedar policies permit the intended tool operations.
-- The Lambda execution role can retrieve information from the Knowledge Base.
-- A resident can receive an answer based on retrieved documentation.
-- A confirmed maintenance request creates or updates a Connect Case.
-- Authorization failures and service errors follow the configured escalation paths.
+Deployment prerequisites, the configuration sequence, deployment commands, and
+post-deployment verification are documented in
+[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
 
 ## 14. Troubleshooting
 
