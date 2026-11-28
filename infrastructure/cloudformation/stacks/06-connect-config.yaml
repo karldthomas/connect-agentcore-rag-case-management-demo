@@ -1,0 +1,1458 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: CloudFormation-managed Horizon Connect and Cases configuration.
+
+Parameters:
+  EnvironmentName: {Type: String}
+  DeploymentContractVersion: {Type: String}
+  ReleaseId: {Type: String, Default: local}
+  ConnectInstanceId: {Type: String, Default: ''}
+  ConnectPhoneNumberId: {Type: String, Default: ''}
+  ConnectPhoneNumber: {Type: String, Default: ''}
+  ConnectCsrQueueId: {Type: String, Default: ''}
+  PropertyApiUrl:
+    Type: String
+    Default: ''
+    Description: AWS_IAM-protected Function URL for the authoritative synthetic property-management API.
+  PropertyApiFunctionArn:
+    Type: String
+    Default: ''
+    Description: Lambda ARN used by the voice agent to sign property API requests.
+  AgentCoreHarnessArn:
+    Type: String
+    Default: ''
+    Description: Existing bounded AgentCore Harness used for voice-call assistance.
+  KnowledgeAgentCoreHarnessArn:
+    Type: String
+    Default: ''
+    Description: Read-only AgentCore Harness used to decide resident KB responses.
+  KnowledgeAgentCoreAgentHarnessArn:
+    Type: String
+    Default: ''
+    Description: Multi-step read-only AgentCore knowledge agent harness.
+  KnowledgeBaseId:
+    Type: String
+    Default: ''
+    Description: Bedrock Knowledge Base used for read-only resident guidance retrieval.
+  KnowledgeSessionTableName:
+    Type: String
+    Default: ''
+    Description: DynamoDB table for short-lived knowledge clarification and Case-offer state.
+  KnowledgeSessionTableArn:
+    Type: String
+    Default: ''
+    Description: ARN of the short-lived knowledge session table.
+  AppConfigApplicationId:
+    Type: String
+    Default: ''
+    Description: AWS AppConfig application ID for Horizon runtime feature flags.
+  AppConfigEnvironmentId:
+    Type: String
+    Default: ''
+    Description: AWS AppConfig environment ID for Horizon runtime feature flags.
+  KnowledgeAgentConfigProfileId:
+    Type: String
+    Default: ''
+    Description: AWS AppConfig profile ID for the knowledge-agent feature flag.
+  MaintenanceTriagePromptArn:
+    Type: String
+    Default: ''
+    Description: Versioned Bedrock Prompt Management prompt for maintenance triage.
+  KnowledgeIntakePromptArn:
+    Type: String
+    Default: ''
+    Description: Versioned Bedrock Prompt Management prompt for pre-RAG intake and decomposition.
+  KnowledgeSynthesisPromptArn:
+    Type: String
+    Default: ''
+    Description: Versioned Bedrock Prompt Management prompt for evidence-grounded responses.
+  KnowledgeAgentPromptArn:
+    Type: String
+    Default: ''
+    Description: Versioned Bedrock Prompt Management prompt for the multi-step knowledge agent.
+  ManagePhoneNumber:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Claim a new DID with CloudFormation instead of using an existing phone number ID.
+  PhoneNumberPrefix:
+    Type: String
+    Default: '+1661'
+    Description: Optional E.164 prefix used when ManagePhoneNumber is true.
+
+Conditions:
+  ManagePhoneNumber: !Equals [!Ref ManagePhoneNumber, 'true']
+  HasExistingPhoneNumber: !Not [!Equals [!Ref ConnectPhoneNumberId, '']]
+  HasPhoneNumber: !Or [!Condition ManagePhoneNumber, !Condition HasExistingPhoneNumber]
+  HasAgentCoreHarness: !Not [!Equals [!Ref AgentCoreHarnessArn, '']]
+  HasKnowledgeAgentCoreHarness: !Not [!Equals [!Ref KnowledgeAgentCoreHarnessArn, '']]
+  HasKnowledgeAgentCoreAgentHarness: !Not [!Equals [!Ref KnowledgeAgentCoreAgentHarnessArn, '']]
+  HasKnowledgeBase: !Not [!Equals [!Ref KnowledgeBaseId, '']]
+  HasKnowledgeSessionTable: !Not [!Equals [!Ref KnowledgeSessionTableArn, '']]
+  HasKnowledgeAgentAppConfig: !And
+    - !Not [!Equals [!Ref AppConfigApplicationId, '']]
+    - !Not [!Equals [!Ref AppConfigEnvironmentId, '']]
+    - !Not [!Equals [!Ref KnowledgeAgentConfigProfileId, '']]
+  HasManagedPrompts: !And
+    - !Not [!Equals [!Ref MaintenanceTriagePromptArn, '']]
+    - !Not [!Equals [!Ref KnowledgeIntakePromptArn, '']]
+    - !Not [!Equals [!Ref KnowledgeSynthesisPromptArn, '']]
+    - !Not [!Equals [!Ref KnowledgeAgentPromptArn, '']]
+  HasPropertyApiFunctionArn: !Not [!Equals [!Ref PropertyApiFunctionArn, '']]
+
+Resources:
+  HorizonPhoneNumber:
+    Type: AWS::Connect::PhoneNumber
+    Condition: ManagePhoneNumber
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      CountryCode: US
+      Prefix: !Ref PhoneNumberPrefix
+      TargetArn: !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}
+      Type: DID
+      Description: !Sub Horizon Residential reference implementation inbound line (${EnvironmentName})
+      Tags:
+        - Key: Project
+          Value: horizon-residential
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: ManagedBy
+          Value: cloudformation
+
+  HorizonInboundFlow:
+    Type: AWS::Connect::ContactFlow
+    DependsOn:
+      - HorizonLexBotIntegration
+      - HorizonVoiceAgentLambdaIntegration
+    Properties:
+      InstanceArn: !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}
+      Name: !Sub Horizon Residential Inbound - ${EnvironmentName}
+      Description: CloudFormation-managed inbound reference flow for Horizon Residential.
+      Type: CONTACT_FLOW
+      State: ACTIVE
+      Content: !Sub |
+        {
+          "Version": "2019-10-30",
+          "StartAction": "horizon-returning-caller-check",
+          "Metadata": {
+            "entryPoint": "Horizon Residential inbound reference flow",
+            "managedBy": "cloudformation"
+          },
+          "Actions": [
+            {
+              "Identifier": "horizon-returning-caller-check",
+              "Type": "InvokeLambdaFunction",
+              "Parameters": {
+                "LambdaFunctionARN": "${HorizonVoiceAgentFunction.Arn}",
+                "InvocationTimeLimitSeconds": "8",
+                "InvocationType": "SYNCHRONOUS",
+                "ResponseValidation": {"ResponseType": "STRING_MAP"}
+              },
+              "Transitions": {
+                "NextAction": "horizon-check-returning-caller",
+                "Errors": [{"NextAction": "horizon-greeting", "ErrorType": "NoMatchingError"}],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-check-returning-caller",
+              "Type": "Compare",
+              "Parameters": {
+                "ComparisonValue": "$.External.hasScheduledService"
+              },
+              "Transitions": {
+                "NextAction": "horizon-greeting",
+                "Conditions": [
+                  {
+                    "NextAction": "horizon-returning-caller-message",
+                    "Condition": {"Operator": "Equals", "Operands": ["true"]}
+                  }
+                ],
+                "Errors": [{"NextAction": "horizon-greeting", "ErrorType": "NoMatchingCondition"}]
+              }
+            },
+            {
+              "Identifier": "horizon-returning-caller-message",
+              "Type": "MessageParticipant",
+              "Parameters": {
+                "Text": "$.External.scheduledMessage"
+              },
+              "Transitions": {
+                "NextAction": "horizon-lex-agent",
+                "Errors": [{"NextAction": "horizon-greeting", "ErrorType": "NoMatchingError"}],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-greeting",
+              "Type": "MessageParticipant",
+              "Parameters": {
+                "Text": "Thank you for calling Horizon Residential. I can help with a home warranty repair."
+              },
+              "Transitions": {
+                "NextAction": "horizon-lex-agent",
+                "Errors": [{"NextAction": "horizon-disconnect", "ErrorType": "NoMatchingError"}],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-lex-agent",
+              "Type": "ConnectParticipantWithLexBot",
+              "Parameters": {
+                "Text": "Tell me what home repair or household equipment problem you are calling about.",
+                "LexV2Bot": {
+                  "AliasArn": "${HorizonVoiceAgentAlias.Arn}"
+                },
+                "LexSessionAttributes": {
+                  "phoneNumber": "$.CustomerEndpoint.Address",
+                  "contactId": "$.ContactId",
+                  "returningCallerPrompted": "$.External.returningCallerPrompted",
+                  "hasScheduledService": "$.External.hasScheduledService",
+                  "scheduledFor": "$.External.scheduledFor"
+                },
+                "LexTimeoutSeconds": {
+                  "Text": "240"
+                }
+              },
+              "Transitions": {
+                "NextAction": "horizon-voice-check-success",
+                "Errors": [
+                  {"NextAction": "horizon-voice-fallback", "ErrorType": "InputTimeLimitExceeded"},
+                  {"NextAction": "horizon-voice-check-success", "ErrorType": "NoMatchingError"},
+                  {"NextAction": "horizon-voice-check-success", "ErrorType": "NoMatchingCondition"}
+                ],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-voice-check-success",
+              "Type": "Compare",
+              "Parameters": {
+                "ComparisonValue": "$.Lex.DialogState"
+              },
+              "Transitions": {
+                "NextAction": "horizon-voice-check-escalation",
+                "Conditions": [
+                  {
+                    "NextAction": "horizon-voice-check-knowledge-answer",
+                    "Condition": {"Operator": "Equals", "Operands": ["Fulfilled"]}
+                  },
+                  {
+                    "NextAction": "horizon-csr-message",
+                    "Condition": {"Operator": "Equals", "Operands": ["Failed"]}
+                  }
+                ],
+                "Errors": [
+                  {"NextAction": "horizon-csr-message", "ErrorType": "NoMatchingCondition"}
+                ]
+              }
+            },
+            {
+              "Identifier": "horizon-voice-check-knowledge-answer",
+              "Type": "Compare",
+              "Parameters": {
+                "ComparisonValue": "$.Lex.SessionAttributes.knowledgeDecision"
+              },
+              "Transitions": {
+                "NextAction": "horizon-case-confirmation",
+                "Conditions": [
+                  {
+                    "NextAction": "horizon-disconnect",
+                    "Condition": {"Operator": "Equals", "Operands": ["ANSWER"]}
+                  }
+                ],
+                "Errors": [{"NextAction": "horizon-case-confirmation", "ErrorType": "NoMatchingCondition"}]
+              }
+            },
+            {
+              "Identifier": "horizon-voice-check-escalation",
+              "Type": "Compare",
+              "Parameters": {
+                "ComparisonValue": "$.Lex.SessionAttributes.escalateToCsr"
+              },
+              "Transitions": {
+                "NextAction": "horizon-case-confirmation",
+                "Conditions": [
+                  {
+                    "NextAction": "horizon-csr-message",
+                    "Condition": {"Operator": "Equals", "Operands": ["true"]}
+                  }
+                ],
+                "Errors": [{"NextAction": "horizon-case-confirmation", "ErrorType": "NoMatchingCondition"}]
+              }
+            },
+            {
+              "Identifier": "horizon-csr-message",
+              "Type": "MessageParticipant",
+              "Parameters": {
+                "Text": "I’ll connect you with a customer service representative now."
+              },
+              "Transitions": {
+                "NextAction": "horizon-set-csr-queue",
+                "Errors": [{"NextAction": "horizon-csr-unavailable", "ErrorType": "NoMatchingError"}],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-set-csr-queue",
+              "Type": "UpdateContactTargetQueue",
+              "Parameters": {
+                "QueueId": "arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}/queue/${ConnectCsrQueueId}"
+              },
+              "Transitions": {
+                "NextAction": "horizon-transfer-csr",
+                "Errors": [{"NextAction": "horizon-csr-unavailable", "ErrorType": "NoMatchingError"}],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-transfer-csr",
+              "Type": "TransferContactToQueue",
+              "Parameters": null,
+              "Transitions": {
+                "NextAction": "horizon-disconnect",
+                "Errors": [
+                  {"NextAction": "horizon-csr-unavailable", "ErrorType": "QueueAtCapacity"},
+                  {"NextAction": "horizon-csr-unavailable", "ErrorType": "NoMatchingError"}
+                ]
+              }
+            },
+            {
+              "Identifier": "horizon-csr-unavailable",
+              "Type": "MessageParticipant",
+              "Parameters": {
+                "Text": "I’m unable to connect you to a customer service representative right now. Please call back and we’ll help with your home repair."
+              },
+              "Transitions": {
+                "NextAction": "horizon-disconnect",
+                "Errors": [{"NextAction": "horizon-disconnect", "ErrorType": "NoMatchingError"}],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-case-confirmation",
+              "Type": "MessageParticipant",
+              "Parameters": {
+                "Text": "Your request is recorded. We will follow up soon. Thank you for calling Horizon Residential."
+              },
+              "Transitions": {
+                "NextAction": "horizon-disconnect",
+                "Errors": [{"NextAction": "horizon-disconnect", "ErrorType": "NoMatchingError"}],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-voice-fallback",
+              "Type": "MessageParticipant",
+              "Parameters": {
+                "Text": "I’m sorry, I could not finish opening the maintenance case. Please call back or use the resident support console."
+              },
+              "Transitions": {
+                "NextAction": "horizon-disconnect",
+                "Errors": [{"NextAction": "horizon-disconnect", "ErrorType": "NoMatchingError"}],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-disconnect",
+              "Type": "DisconnectParticipant",
+              "Parameters": {},
+              "Transitions": {}
+            }
+          ]
+        }
+      Tags:
+        - Key: Project
+          Value: horizon-residential
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: ManagedBy
+          Value: cloudformation
+
+  HorizonTextTestFlow:
+    Type: AWS::Connect::ContactFlow
+    DependsOn:
+      - HorizonLexBotIntegration
+      - HorizonVoiceAgentLambdaIntegration
+    Properties:
+      InstanceArn: !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}
+      Name: !Sub Horizon Residential Text Test - ${EnvironmentName}
+      Description: CloudFormation-managed chat flow for testing Lex fulfillment and case creation without a phone call.
+      Type: CONTACT_FLOW
+      State: ACTIVE
+      Content: !Sub |
+        {
+          "Version": "2019-10-30",
+          "StartAction": "horizon-chat-returning-caller-check",
+          "Metadata": {
+            "entryPoint": "Horizon Residential text test flow",
+            "managedBy": "cloudformation"
+          },
+          "Actions": [
+            {
+              "Identifier": "horizon-chat-returning-caller-check",
+              "Type": "InvokeLambdaFunction",
+              "Parameters": {
+                "LambdaFunctionARN": "${HorizonVoiceAgentFunction.Arn}",
+                "InvocationTimeLimitSeconds": "8",
+                "InvocationType": "SYNCHRONOUS",
+                "LambdaInvocationAttributes": {
+                  "phoneNumber": "+19195550122"
+                },
+                "ResponseValidation": {"ResponseType": "STRING_MAP"}
+              },
+              "Transitions": {
+                "NextAction": "horizon-chat-check-returning-caller",
+                "Errors": [{"NextAction": "horizon-chat-greeting", "ErrorType": "NoMatchingError"}],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-chat-check-returning-caller",
+              "Type": "Compare",
+              "Parameters": {
+                "ComparisonValue": "$.External.hasScheduledService"
+              },
+              "Transitions": {
+                "NextAction": "horizon-chat-greeting",
+                "Conditions": [
+                  {
+                    "NextAction": "horizon-chat-returning-caller-message",
+                    "Condition": {"Operator": "Equals", "Operands": ["true"]}
+                  }
+                ],
+                "Errors": [{"NextAction": "horizon-chat-greeting", "ErrorType": "NoMatchingCondition"}]
+              }
+            },
+            {
+              "Identifier": "horizon-chat-returning-caller-message",
+              "Type": "MessageParticipant",
+              "Parameters": {
+                "Text": "$.External.scheduledMessage"
+              },
+              "Transitions": {
+                "NextAction": "horizon-chat-lex-agent",
+                "Errors": [{"NextAction": "horizon-chat-greeting", "ErrorType": "NoMatchingError"}],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-chat-greeting",
+              "Type": "MessageParticipant",
+              "Parameters": {
+                "Text": "This is the Horizon Residential home warranty test. Describe the repair or household equipment problem you need help with."
+              },
+              "Transitions": {
+                "NextAction": "horizon-chat-lex-agent",
+                "Errors": [{"NextAction": "horizon-chat-disconnect", "ErrorType": "NoMatchingError"}],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-chat-lex-agent",
+              "Type": "ConnectParticipantWithLexBot",
+              "Parameters": {
+                "Text": "Please describe the home repair or household equipment problem in one message.",
+                "LexV2Bot": {
+                  "AliasArn": "${HorizonVoiceAgentAlias.Arn}"
+                },
+                "LexSessionAttributes": {
+                  "channel": "chat",
+                  "phoneNumber": "+19195550122",
+                  "callbackNumberChoice": "called_from",
+                  "contactId": "$.ContactId",
+                  "returningCallerPrompted": "$.External.returningCallerPrompted",
+                  "hasScheduledService": "$.External.hasScheduledService",
+                  "scheduledFor": "$.External.scheduledFor"
+                },
+                "LexTimeoutSeconds": {
+                  "Text": "240"
+                }
+              },
+              "Transitions": {
+                "NextAction": "horizon-chat-check-success",
+                "Errors": [
+                  {"NextAction": "horizon-chat-fallback", "ErrorType": "InputTimeLimitExceeded"},
+                  {"NextAction": "horizon-chat-check-success", "ErrorType": "NoMatchingError"},
+                  {"NextAction": "horizon-chat-check-success", "ErrorType": "NoMatchingCondition"}
+                ],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-chat-check-success",
+              "Type": "Compare",
+              "Parameters": {
+                "ComparisonValue": "$.Lex.DialogState"
+              },
+              "Transitions": {
+                "NextAction": "horizon-chat-check-escalation",
+                "Conditions": [
+                  {
+                    "NextAction": "horizon-chat-check-knowledge-answer",
+                    "Condition": {"Operator": "Equals", "Operands": ["Fulfilled"]}
+                  },
+                  {
+                    "NextAction": "horizon-chat-csr-message",
+                    "Condition": {"Operator": "Equals", "Operands": ["Failed"]}
+                  }
+                ],
+                "Errors": [
+                  {"NextAction": "horizon-chat-csr-message", "ErrorType": "NoMatchingCondition"}
+                ]
+              }
+            },
+            {
+              "Identifier": "horizon-chat-check-knowledge-answer",
+              "Type": "Compare",
+              "Parameters": {
+                "ComparisonValue": "$.Lex.SessionAttributes.knowledgeDecision"
+              },
+              "Transitions": {
+                "NextAction": "horizon-chat-case-confirmation",
+                "Conditions": [
+                  {
+                    "NextAction": "horizon-chat-disconnect",
+                    "Condition": {"Operator": "Equals", "Operands": ["ANSWER"]}
+                  }
+                ],
+                "Errors": [{"NextAction": "horizon-chat-case-confirmation", "ErrorType": "NoMatchingCondition"}]
+              }
+            },
+            {
+              "Identifier": "horizon-chat-check-escalation",
+              "Type": "Compare",
+              "Parameters": {
+                "ComparisonValue": "$.Lex.SessionAttributes.escalateToCsr"
+              },
+              "Transitions": {
+                "NextAction": "horizon-chat-case-confirmation",
+                "Conditions": [
+                  {
+                    "NextAction": "horizon-chat-csr-message",
+                    "Condition": {"Operator": "Equals", "Operands": ["true"]}
+                  }
+                ],
+                "Errors": [{"NextAction": "horizon-chat-case-confirmation", "ErrorType": "NoMatchingCondition"}]
+              }
+            },
+            {
+              "Identifier": "horizon-chat-csr-message",
+              "Type": "MessageParticipant",
+              "Parameters": {
+                "Text": "I’ll connect you with a customer service representative now."
+              },
+              "Transitions": {
+                "NextAction": "horizon-chat-set-csr-queue",
+                "Errors": [{"NextAction": "horizon-chat-csr-unavailable", "ErrorType": "NoMatchingError"}],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-chat-set-csr-queue",
+              "Type": "UpdateContactTargetQueue",
+              "Parameters": {
+                "QueueId": "arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}/queue/${ConnectCsrQueueId}"
+              },
+              "Transitions": {
+                "NextAction": "horizon-chat-transfer-csr",
+                "Errors": [{"NextAction": "horizon-chat-csr-unavailable", "ErrorType": "NoMatchingError"}],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-chat-transfer-csr",
+              "Type": "TransferContactToQueue",
+              "Parameters": null,
+              "Transitions": {
+                "NextAction": "horizon-chat-disconnect",
+                "Errors": [
+                  {"NextAction": "horizon-chat-csr-unavailable", "ErrorType": "QueueAtCapacity"},
+                  {"NextAction": "horizon-chat-csr-unavailable", "ErrorType": "NoMatchingError"}
+                ]
+              }
+            },
+            {
+              "Identifier": "horizon-chat-csr-unavailable",
+              "Type": "MessageParticipant",
+              "Parameters": {
+                "Text": "I’m unable to connect you to a customer service representative right now. Please call back and we’ll help with your home repair."
+              },
+              "Transitions": {
+                "NextAction": "horizon-chat-disconnect",
+                "Errors": [{"NextAction": "horizon-chat-disconnect", "ErrorType": "NoMatchingError"}],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-chat-case-confirmation",
+              "Type": "MessageParticipant",
+              "Parameters": {
+                "Text": "Thanks. A maintenance team member will follow up."
+              },
+              "Transitions": {
+                "NextAction": "horizon-chat-disconnect",
+                "Errors": [{"NextAction": "horizon-chat-disconnect", "ErrorType": "NoMatchingError"}],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-chat-fallback",
+              "Type": "MessageParticipant",
+              "Parameters": {
+                "Text": "I could not finish opening the maintenance case. Please try the text test again."
+              },
+              "Transitions": {
+                "NextAction": "horizon-chat-disconnect",
+                "Errors": [{"NextAction": "horizon-chat-disconnect", "ErrorType": "NoMatchingError"}],
+                "Conditions": []
+              }
+            },
+            {
+              "Identifier": "horizon-chat-disconnect",
+              "Type": "DisconnectParticipant",
+              "Parameters": {},
+              "Transitions": {}
+            }
+          ]
+        }
+      Tags:
+        - Key: Project
+          Value: horizon-residential
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: ManagedBy
+          Value: cloudformation
+
+  HorizonCasesDomain:
+    Type: AWS::Cases::Domain
+    Properties:
+      Name: !Sub Horizon Residential Cases - ${EnvironmentName}
+      Tags:
+        - Key: Project
+          Value: horizon-residential
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: ManagedBy
+          Value: cloudformation
+
+  HorizonCustomerProfilesDomain:
+    Type: AWS::CustomerProfiles::Domain
+    Properties:
+      DomainName: !Sub horizon-${EnvironmentName}-profiles
+      DefaultExpirationDays: 365
+      Tags:
+        - Key: Project
+          Value: horizon-residential
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: ManagedBy
+          Value: cloudformation
+
+  HorizonLexBotRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub horizon-${EnvironmentName}-lex-voice-agent
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lexv2.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: HorizonLexVoiceSynthesis
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: polly:SynthesizeSpeech
+                Resource: '*'
+      Tags:
+        - Key: Project
+          Value: horizon-residential
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  HorizonVoiceAgentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub horizon-${EnvironmentName}-voice-agent
+      Description: Connect/Lex code hook that lets the LLM route resident support requests and create tagged maintenance Cases.
+      CodeUri: ../../..
+      Handler: integrations.voice_agent.handler
+      Runtime: python3.12
+      Architectures: [arm64]
+      Timeout: 240
+      MemorySize: 512
+      Layers:
+        - '{{resolve:ssm:/aws/service/aws-appconfig/lambda-extension/arm64/latest}}'
+      Policies:
+        - AWSLambdaBasicExecutionRole
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - cases:CreateCase
+                - cases:TagResource
+                - cases:SearchCases
+                - cases:SearchRelatedItems
+                - cases:CreateRelatedItem
+              Resource:
+                - !GetAtt HorizonCasesDomain.DomainArn
+                - !Sub ${HorizonCasesDomain.DomainArn}/*
+            - Effect: Allow
+              Action: connect:DescribeContact
+              Resource: !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}/contact/*
+            - Effect: Allow
+              Action:
+                - profile:SearchProfiles
+                - profile:CreateProfile
+              Resource: !Sub arn:${AWS::Partition}:profile:${AWS::Region}:${AWS::AccountId}:domains/${HorizonCustomerProfilesDomain}
+            - Effect: Allow
+              Action:
+                - bedrock-agentcore:InvokeHarness
+                - bedrock-agentcore:InvokeAgentRuntime
+              Resource:
+                - !If
+                  - HasAgentCoreHarness
+                  - !Ref AgentCoreHarnessArn
+                  - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:harness/*
+                - !If
+                  - HasKnowledgeAgentCoreHarness
+                  - !Ref KnowledgeAgentCoreHarnessArn
+                  - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:harness/*
+                - !If
+                  - HasKnowledgeAgentCoreAgentHarness
+                  - !Ref KnowledgeAgentCoreAgentHarnessArn
+                  - !Sub arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:harness/*
+            - Effect: Allow
+              Action: bedrock:Retrieve
+              Resource: !If
+                - HasKnowledgeBase
+                - !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:knowledge-base/${KnowledgeBaseId}
+                - '*'
+            - Effect: Allow
+              Action:
+                - appconfig:StartConfigurationSession
+                - appconfig:GetLatestConfiguration
+              Resource: '*'
+            - Effect: Allow
+              Action:
+                - lambda:InvokeFunction
+                - lambda:InvokeFunctionUrl
+              Resource: !If
+                - HasPropertyApiFunctionArn
+                - !Ref PropertyApiFunctionArn
+                - !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:horizon-${EnvironmentName}-property-api
+            - Effect: Allow
+              Action: bedrock:GetPrompt
+              Resource: !If
+                - HasManagedPrompts
+                - [!Ref MaintenanceTriagePromptArn, !Ref KnowledgeIntakePromptArn, !Ref KnowledgeSynthesisPromptArn, !Ref KnowledgeAgentPromptArn]
+                - '*'
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:DeleteItem
+              Resource: !If
+                - HasKnowledgeSessionTable
+                - !Ref KnowledgeSessionTableArn
+                - '*'
+      Environment:
+        Variables:
+          AWS_ACCOUNT_ID: !Ref AWS::AccountId
+          HORIZON_CONNECT_INSTANCE_ID: !Ref ConnectInstanceId
+          HORIZON_ENVIRONMENT: !Ref EnvironmentName
+          HORIZON_PROPERTY_API_URL: !Ref PropertyApiUrl
+          HORIZON_PROPERTY_API_AUTH: aws_iam
+          HORIZON_CASES_DOMAIN_ID: !GetAtt HorizonCasesDomain.DomainId
+          HORIZON_MAINTENANCE_TEMPLATE_ID: !GetAtt HorizonMaintenanceTemplate.TemplateId
+          HORIZON_PROFILES_DOMAIN_NAME: !Ref HorizonCustomerProfilesDomain
+          HORIZON_AGENTCORE_HARNESS_ARN: !Ref AgentCoreHarnessArn
+          HORIZON_KNOWLEDGE_AGENTCORE_HARNESS_ARN: !Ref KnowledgeAgentCoreHarnessArn
+          HORIZON_KNOWLEDGE_AGENTCORE_AGENT_HARNESS_ARN: !Ref KnowledgeAgentCoreAgentHarnessArn
+          HORIZON_KNOWLEDGE_BASE_ID: !Ref KnowledgeBaseId
+          HORIZON_KNOWLEDGE_SESSION_TABLE_NAME: !Ref KnowledgeSessionTableName
+          HORIZON_KNOWLEDGE_AGENT_MODE: bounded
+          HORIZON_KNOWLEDGE_AGENT_APPCONFIG_PATH: !If
+            - HasKnowledgeAgentAppConfig
+            - !Sub /applications/${AppConfigApplicationId}/environments/${AppConfigEnvironmentId}/configurations/${KnowledgeAgentConfigProfileId}
+            - ''
+          AWS_APPCONFIG_EXTENSION_PREFETCH_LIST: !If
+            - HasKnowledgeAgentAppConfig
+            - !Sub ${AppConfigApplicationId}:${AppConfigEnvironmentId}:${KnowledgeAgentConfigProfileId}
+            - ''
+          HORIZON_MAINTENANCE_TRIAGE_PROMPT_ARN: !Ref MaintenanceTriagePromptArn
+          HORIZON_KNOWLEDGE_INTAKE_PROMPT_ARN: !Ref KnowledgeIntakePromptArn
+          HORIZON_KNOWLEDGE_SYNTHESIS_PROMPT_ARN: !Ref KnowledgeSynthesisPromptArn
+          HORIZON_KNOWLEDGE_AGENT_PROMPT_ARN: !Ref KnowledgeAgentPromptArn
+          HORIZON_CASE_ISSUE_CATEGORY_FIELD_ID: !GetAtt HorizonIssueCategory.FieldId
+          HORIZON_CASE_ISSUE_DESCRIPTION_FIELD_ID: !GetAtt HorizonIssueDescription.FieldId
+          HORIZON_CASE_URGENCY_FIELD_ID: !GetAtt HorizonUrgency.FieldId
+          HORIZON_CASE_RESIDENT_ID_FIELD_ID: !GetAtt HorizonResidentId.FieldId
+          HORIZON_CASE_PROPERTY_ID_FIELD_ID: !GetAtt HorizonPropertyId.FieldId
+          HORIZON_CASE_UNIT_ID_FIELD_ID: !GetAtt HorizonUnitId.FieldId
+          HORIZON_CASE_WORK_ORDER_ID_FIELD_ID: !GetAtt HorizonWorkOrderId.FieldId
+          HORIZON_CASE_WORK_ORDER_STATUS_FIELD_ID: !GetAtt HorizonWorkOrderStatus.FieldId
+          HORIZON_CASE_SCHEDULED_FOR_FIELD_ID: !GetAtt HorizonScheduledFor.FieldId
+          HORIZON_CASE_TECHNICIAN_FIELD_ID: !GetAtt HorizonTechnician.FieldId
+          HORIZON_CASE_CALLBACK_PHONE_FIELD_ID: !GetAtt HorizonCallbackPhone.FieldId
+          HORIZON_CASE_ACCESS_CLASS_FIELD_ID: !GetAtt HorizonAccessClass.FieldId
+
+  HorizonVoiceAgentConnectInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref HorizonVoiceAgentFunction
+      Principal: connect.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}
+      SourceAccount: !Ref AWS::AccountId
+
+  HorizonVoiceAgentLambdaIntegration:
+    Type: AWS::Connect::IntegrationAssociation
+    DependsOn: HorizonVoiceAgentConnectInvokePermission
+    Properties:
+      InstanceId: !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}
+      IntegrationArn: !GetAtt HorizonVoiceAgentFunction.Arn
+      IntegrationType: LAMBDA_FUNCTION
+
+  HorizonVoiceAgentBot:
+    Type: AWS::Lex::Bot
+    Properties:
+      Name: !Sub horizon-${EnvironmentName}-voice-agent
+      Description: Voice maintenance intake agent for the Horizon Residential demonstration.
+      RoleArn: !GetAtt HorizonLexBotRole.Arn
+      AutoBuildBotLocales: true
+      DataPrivacy:
+        ChildDirected: false
+      IdleSessionTTLInSeconds: 300
+      BotTags:
+        - Key: Project
+          Value: horizon-residential
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: AmazonConnectEnabled
+          Value: 'True'
+      BotLocales:
+        - LocaleId: en_US
+          Description: English resident support intake; the LLM owns request routing and escalation.
+          NluConfidenceThreshold: 0.35
+          VoiceSettings:
+            Engine: generative
+            VoiceId: Danielle
+          SlotTypes:
+            - Name: CallbackNumberChoice
+              Description: Whether the demo should use the inbound caller number or another callback number.
+              SlotTypeValues:
+                - SampleValue:
+                    Value: called_from
+                  Synonyms:
+                    - Value: the number I called from
+                    - Value: this number
+                    - Value: same number
+                    - Value: current number
+                    - Value: yes
+                    - Value: sure
+                    - Value: okay
+                    - Value: use this number
+                - SampleValue:
+                    Value: another_number
+                  Synonyms:
+                    - Value: another number
+                    - Value: a different number
+                    - Value: use a new number
+                    - Value: other number
+              ValueSelectionSetting:
+                ResolutionStrategy: TOP_RESOLUTION
+          Intents:
+            - Name: HorizonRequestIntent
+              Description: Capture a resident turn for the LLM support and escalation boundary.
+              SampleUtterances:
+                - Utterance: My air conditioner is not working
+                - Utterance: My air conditioner is broken
+                - Utterance: The heater is not working
+                - Utterance: I have a water leak
+                - Utterance: My sink is clogged
+                - Utterance: The lights are out
+                - Utterance: My refrigerator is broken
+                - Utterance: I need to report a maintenance issue
+                - Utterance: Is this covered by the home warranty
+                - Utterance: Does the home warranty cover this problem
+                - Utterance: What should I do about this repair
+                - Utterance: How do I request maintenance
+                - Utterance: What happens after I report a maintenance issue
+                - Utterance: Is my broken heater covered and can someone fix it
+                - Utterance: What should I do if there is a water leak
+                - Utterance: I have a question about my maintenance request
+                - Utterance: I need help
+                - Utterance: I have a question
+                - Utterance: Can you help me
+                - Utterance: I need support
+                - Utterance: I want to check on a request
+                - Utterance: When will the technician arrive
+              Slots:
+                - Name: CallbackNumberChoice
+                  Description: Use the called-from number or another callback number.
+                  SlotTypeName: CallbackNumberChoice
+                  ValueElicitationSetting:
+                    SlotConstraint: Optional
+                    PromptSpecification:
+                      MaxRetries: 2
+                      MessageGroupsList:
+                        - Message:
+                            PlainTextMessage:
+                              Value: Would you like us to call back the number you called from, or use another number?
+                - Name: CallbackNumber
+                  Description: Optional alternate callback number for the demo.
+                  SlotTypeName: AMAZON.PhoneNumber
+                  ValueElicitationSetting:
+                    SlotConstraint: Optional
+              SlotPriorities:
+                - Priority: 1
+                  SlotName: CallbackNumberChoice
+                - Priority: 2
+                  SlotName: CallbackNumber
+              FulfillmentCodeHook:
+                Enabled: true
+                IsActive: true
+            - Name: FallbackIntent
+              ParentIntentSignature: AMAZON.FallbackIntent
+              Description: Technical Lex catch-all; the Lambda sends the utterance to the LLM boundary.
+              FulfillmentCodeHook:
+                Enabled: true
+                IsActive: true
+
+  HorizonVoiceAgentBotVersion:
+    Type: AWS::Lex::BotVersion
+    Properties:
+      BotId: !Ref HorizonVoiceAgentBot
+      Description: !Sub Horizon voice agent release ${ReleaseId}
+      BotVersionLocaleSpecification:
+        - LocaleId: en_US
+          BotVersionLocaleDetails:
+            SourceBotVersion: DRAFT
+
+  HorizonVoiceAgentAlias:
+    Type: AWS::Lex::BotAlias
+    Properties:
+      BotAliasName: LIVE
+      Description: Stable Amazon Connect alias for the Horizon voice agent.
+      BotId: !Ref HorizonVoiceAgentBot
+      BotVersion: !GetAtt HorizonVoiceAgentBotVersion.BotVersion
+      BotAliasLocaleSettings:
+        - LocaleId: en_US
+          BotAliasLocaleSetting:
+            Enabled: true
+            CodeHookSpecification:
+              LambdaCodeHook:
+                CodeHookInterfaceVersion: '1.0'
+                LambdaArn: !GetAtt HorizonVoiceAgentFunction.Arn
+      BotAliasTags:
+        - Key: Project
+          Value: horizon-residential
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  HorizonVoiceAgentInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref HorizonVoiceAgentFunction
+      Principal: lexv2.amazonaws.com
+      SourceArn: !GetAtt HorizonVoiceAgentAlias.Arn
+      SourceAccount: !Ref AWS::AccountId
+
+  HorizonLexBotIntegration:
+    Type: AWS::Connect::IntegrationAssociation
+    DependsOn:
+      - HorizonVoiceAgentAlias
+      - HorizonVoiceAgentInvokePermission
+    Properties:
+      InstanceId: !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}
+      IntegrationArn: !GetAtt HorizonVoiceAgentAlias.Arn
+      IntegrationType: LEX_BOT
+      Tags:
+        - Key: Project
+          Value: horizon-residential
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  HorizonCasesIntegration:
+    Type: AWS::Connect::IntegrationAssociation
+    DependsOn: HorizonCasesDomain
+    Properties:
+      InstanceId: !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}
+      IntegrationArn: !GetAtt HorizonCasesDomain.DomainArn
+      IntegrationType: CASES_DOMAIN
+      Tags:
+        - Key: Project
+          Value: horizon-residential
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  HorizonIssueCategory:
+    Type: AWS::Cases::Field
+    Properties:
+      DomainId: !Select [1, !Split ['/', !GetAtt HorizonCasesDomain.DomainArn]]
+      Name: issue_category
+      Type: Text
+      Description: Resident support category used for routing and reporting.
+      Attributes:
+        Text:
+          IsMultiline: false
+
+  HorizonIssueDescription:
+    Type: AWS::Cases::Field
+    Properties:
+      DomainId: !Select [1, !Split ['/', !GetAtt HorizonCasesDomain.DomainArn]]
+      Name: issue_description
+      Type: Text
+      Description: Resident's original description of the issue.
+      Attributes:
+        Text:
+          IsMultiline: true
+
+  HorizonUrgency:
+    Type: AWS::Cases::Field
+    Properties:
+      DomainId: !Select [1, !Split ['/', !GetAtt HorizonCasesDomain.DomainArn]]
+      Name: urgency
+      Type: Text
+      Description: Normalized urgency used by the maintenance workflow.
+      Attributes:
+        Text:
+          IsMultiline: false
+
+  HorizonResidentId:
+    Type: AWS::Cases::Field
+    Properties:
+      DomainId: !Select [1, !Split ['/', !GetAtt HorizonCasesDomain.DomainArn]]
+      Name: resident_id
+      Type: Text
+      Description: Synthetic property-system resident identifier.
+      Attributes:
+        Text:
+          IsMultiline: false
+
+  HorizonPropertyId:
+    Type: AWS::Cases::Field
+    Properties:
+      DomainId: !Select [1, !Split ['/', !GetAtt HorizonCasesDomain.DomainArn]]
+      Name: property_id
+      Type: Text
+      Description: Synthetic property identifier.
+      Attributes:
+        Text:
+          IsMultiline: false
+
+  HorizonUnitId:
+    Type: AWS::Cases::Field
+    Properties:
+      DomainId: !Select [1, !Split ['/', !GetAtt HorizonCasesDomain.DomainArn]]
+      Name: unit_id
+      Type: Text
+      Description: Synthetic unit identifier.
+      Attributes:
+        Text:
+          IsMultiline: false
+
+  HorizonWorkOrderId:
+    Type: AWS::Cases::Field
+    Properties:
+      DomainId: !Select [1, !Split ['/', !GetAtt HorizonCasesDomain.DomainArn]]
+      Name: work_order_id
+      Type: Text
+      Description: Stable work-order identifier stored on the maintenance Case.
+      Attributes:
+        Text:
+          IsMultiline: false
+
+  HorizonWorkOrderStatus:
+    Type: AWS::Cases::Field
+    Properties:
+      DomainId: !Select [1, !Split ['/', !GetAtt HorizonCasesDomain.DomainArn]]
+      Name: work_order_status
+      Type: Text
+      Description: Current status of the Case-managed maintenance work order.
+      Attributes:
+        Text:
+          IsMultiline: false
+
+  HorizonScheduledFor:
+    Type: AWS::Cases::Field
+    Properties:
+      DomainId: !Select [1, !Split ['/', !GetAtt HorizonCasesDomain.DomainArn]]
+      Name: scheduled_for
+      Type: Text
+      Description: Scheduled service time for the Case-managed maintenance work order.
+      Attributes:
+        Text:
+          IsMultiline: false
+
+  HorizonTechnician:
+    Type: AWS::Cases::Field
+    Properties:
+      DomainId: !Select [1, !Split ['/', !GetAtt HorizonCasesDomain.DomainArn]]
+      Name: technician
+      Type: Text
+      Description: Assigned technician or dispatch owner for the maintenance work order.
+      Attributes:
+        Text:
+          IsMultiline: false
+
+  HorizonCallbackPhone:
+    Type: AWS::Cases::Field
+    Properties:
+      DomainId: !Select [1, !Split ['/', !GetAtt HorizonCasesDomain.DomainArn]]
+      Name: callback_phone
+      Type: Text
+      Description: Demo callback number selected by the caller for follow-up.
+      Attributes:
+        Text:
+          IsMultiline: false
+
+  HorizonAccessClass:
+    Type: AWS::Cases::Field
+    Properties:
+      DomainId: !Select [1, !Split ['/', !GetAtt HorizonCasesDomain.DomainArn]]
+      Name: access_class
+      Type: Text
+      Description: Case tag classification used for tag-based access control.
+      Attributes:
+        Text:
+          IsMultiline: false
+
+  HorizonMaintenanceRule:
+    Type: AWS::Cases::CaseRule
+    Properties:
+      DomainId: !Select [1, !Split ['/', !GetAtt HorizonCasesDomain.DomainArn]]
+      Name: maintenance_work_order_required
+      Description: Require a Case-managed work-order correlation when the case is maintenance.
+      Rule:
+        Required:
+          DefaultValue: false
+          Conditions:
+            - EqualTo:
+                OperandOne:
+                  FieldId: !GetAtt HorizonIssueCategory.FieldId
+                OperandTwo:
+                  StringValue: maintenance
+                Result: true
+
+  HorizonCaseLayout:
+    Type: AWS::Cases::Layout
+    Properties:
+      DomainId: !Select [1, !Split ['/', !GetAtt HorizonCasesDomain.DomainArn]]
+      Name: horizon_residential_case_layout
+      Content:
+        Basic:
+          TopPanel:
+            Sections:
+              - FieldGroup:
+                  Name: Resident support summary
+                  Fields:
+                    - Id: !GetAtt HorizonIssueCategory.FieldId
+                    - Id: !GetAtt HorizonUrgency.FieldId
+                    - Id: !GetAtt HorizonAccessClass.FieldId
+                    - Id: !GetAtt HorizonResidentId.FieldId
+                    - Id: !GetAtt HorizonWorkOrderId.FieldId
+                    - Id: !GetAtt HorizonWorkOrderStatus.FieldId
+                    - Id: !GetAtt HorizonCallbackPhone.FieldId
+          MoreInfo:
+            Sections:
+              - FieldGroup:
+                  Name: Property and work-order context
+                  Fields:
+                    - Id: !GetAtt HorizonIssueDescription.FieldId
+                    - Id: !GetAtt HorizonPropertyId.FieldId
+                    - Id: !GetAtt HorizonUnitId.FieldId
+                    - Id: !GetAtt HorizonScheduledFor.FieldId
+                    - Id: !GetAtt HorizonTechnician.FieldId
+
+  HorizonMaintenanceTemplate:
+    Type: AWS::Cases::Template
+    Properties:
+      DomainId: !Select [1, !Split ['/', !GetAtt HorizonCasesDomain.DomainArn]]
+      Name: horizon_maintenance
+      Description: Maintenance Case template with the work-order record stored in Case fields.
+      Status: Active
+      LayoutConfiguration:
+        DefaultLayout: !GetAtt HorizonCaseLayout.LayoutId
+      RequiredFields:
+        - FieldId: !GetAtt HorizonIssueCategory.FieldId
+        - FieldId: !GetAtt HorizonIssueDescription.FieldId
+        - FieldId: !GetAtt HorizonWorkOrderStatus.FieldId
+        - FieldId: !GetAtt HorizonScheduledFor.FieldId
+        - FieldId: !GetAtt HorizonTechnician.FieldId
+        - FieldId: !GetAtt HorizonAccessClass.FieldId
+        - FieldId: !GetAtt HorizonCallbackPhone.FieldId
+      Rules:
+        - CaseRuleId: !GetAtt HorizonMaintenanceRule.CaseRuleId
+          FieldId: !GetAtt HorizonWorkOrderId.FieldId
+      Tags:
+        - Key: horizon:case-type
+          Value: maintenance
+        - Key: Project
+          Value: horizon-residential
+
+  HorizonBillingTemplate:
+    Type: AWS::Cases::Template
+    Properties:
+      DomainId: !Select [1, !Split ['/', !GetAtt HorizonCasesDomain.DomainArn]]
+      Name: horizon_billing
+      Description: Billing question or dispute case template.
+      Status: Active
+      LayoutConfiguration:
+        DefaultLayout: !GetAtt HorizonCaseLayout.LayoutId
+      RequiredFields:
+        - FieldId: !GetAtt HorizonIssueCategory.FieldId
+        - FieldId: !GetAtt HorizonIssueDescription.FieldId
+        - FieldId: !GetAtt HorizonAccessClass.FieldId
+      Tags:
+        - Key: horizon:case-type
+          Value: billing
+        - Key: Project
+          Value: horizon-residential
+
+  HorizonLeaseTemplate:
+    Type: AWS::Cases::Template
+    Properties:
+      DomainId: !Select [1, !Split ['/', !GetAtt HorizonCasesDomain.DomainArn]]
+      Name: horizon_lease
+      Description: Lease and renewal inquiry case template.
+      Status: Active
+      LayoutConfiguration:
+        DefaultLayout: !GetAtt HorizonCaseLayout.LayoutId
+      RequiredFields:
+        - FieldId: !GetAtt HorizonIssueCategory.FieldId
+        - FieldId: !GetAtt HorizonIssueDescription.FieldId
+        - FieldId: !GetAtt HorizonAccessClass.FieldId
+      Tags:
+        - Key: horizon:case-type
+          Value: lease
+        - Key: Project
+          Value: horizon-residential
+
+  HorizonComplaintTemplate:
+    Type: AWS::Cases::Template
+    Properties:
+      DomainId: !Select [1, !Split ['/', !GetAtt HorizonCasesDomain.DomainArn]]
+      Name: horizon_complaint
+      Description: Resident complaint and escalation case template.
+      Status: Active
+      LayoutConfiguration:
+        DefaultLayout: !GetAtt HorizonCaseLayout.LayoutId
+      RequiredFields:
+        - FieldId: !GetAtt HorizonIssueCategory.FieldId
+        - FieldId: !GetAtt HorizonIssueDescription.FieldId
+        - FieldId: !GetAtt HorizonAccessClass.FieldId
+      Tags:
+        - Key: horizon:case-type
+          Value: complaint
+        - Key: Project
+          Value: horizon-residential
+
+  HorizonMaintenanceTagPropagation:
+    Type: AWS::CloudFormation::CustomResource
+    Properties:
+      ServiceToken: !GetAtt CasesConfigurationFunction.Arn
+      Action: PropagateCaseTemplateTags
+      DomainId: !Select [1, !Split ['/', !GetAtt HorizonCasesDomain.DomainArn]]
+      TemplateId: !GetAtt HorizonMaintenanceTemplate.TemplateId
+      TagKey: horizon:case-type
+      TagValue: maintenance
+
+  HorizonBillingTagPropagation:
+    Type: AWS::CloudFormation::CustomResource
+    Properties:
+      ServiceToken: !GetAtt CasesConfigurationFunction.Arn
+      Action: PropagateCaseTemplateTags
+      DomainId: !Select [1, !Split ['/', !GetAtt HorizonCasesDomain.DomainArn]]
+      TemplateId: !GetAtt HorizonBillingTemplate.TemplateId
+      TagKey: horizon:case-type
+      TagValue: billing
+
+  HorizonLeaseTagPropagation:
+    Type: AWS::CloudFormation::CustomResource
+    Properties:
+      ServiceToken: !GetAtt CasesConfigurationFunction.Arn
+      Action: PropagateCaseTemplateTags
+      DomainId: !Select [1, !Split ['/', !GetAtt HorizonCasesDomain.DomainArn]]
+      TemplateId: !GetAtt HorizonLeaseTemplate.TemplateId
+      TagKey: horizon:case-type
+      TagValue: lease
+
+  HorizonComplaintTagPropagation:
+    Type: AWS::CloudFormation::CustomResource
+    Properties:
+      ServiceToken: !GetAtt CasesConfigurationFunction.Arn
+      Action: PropagateCaseTemplateTags
+      DomainId: !Select [1, !Split ['/', !GetAtt HorizonCasesDomain.DomainArn]]
+      TemplateId: !GetAtt HorizonComplaintTemplate.TemplateId
+      TagKey: horizon:case-type
+      TagValue: complaint
+
+  HorizonMaintenanceSecurityProfile:
+    Type: AWS::Connect::SecurityProfile
+    Properties:
+      InstanceArn: !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}
+      SecurityProfileName: !Sub Horizon Maintenance CSR - ${EnvironmentName}
+      Description: CSR access limited to maintenance-tagged Cases.
+      Permissions: ['Cases.Create', 'Cases.View', 'Cases.Edit']
+      TagRestrictedResources: [Case]
+      AllowedAccessControlTags:
+        - Key: horizon:case-type
+          Value: maintenance
+      Tags:
+        - Key: Project
+          Value: horizon-residential
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  HorizonBillingSecurityProfile:
+    Type: AWS::Connect::SecurityProfile
+    Properties:
+      InstanceArn: !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}
+      SecurityProfileName: !Sub Horizon Billing CSR - ${EnvironmentName}
+      Description: CSR access limited to billing-tagged Cases.
+      Permissions: ['Cases.Create', 'Cases.View', 'Cases.Edit']
+      TagRestrictedResources: [Case]
+      AllowedAccessControlTags:
+        - Key: horizon:case-type
+          Value: billing
+      Tags:
+        - Key: Project
+          Value: horizon-residential
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  HorizonLeaseSecurityProfile:
+    Type: AWS::Connect::SecurityProfile
+    Properties:
+      InstanceArn: !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}
+      SecurityProfileName: !Sub Horizon Lease CSR - ${EnvironmentName}
+      Description: CSR access limited to lease-tagged Cases.
+      Permissions: ['Cases.Create', 'Cases.View', 'Cases.Edit']
+      TagRestrictedResources: [Case]
+      AllowedAccessControlTags:
+        - Key: horizon:case-type
+          Value: lease
+      Tags:
+        - Key: Project
+          Value: horizon-residential
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  HorizonSupervisorSecurityProfile:
+    Type: AWS::Connect::SecurityProfile
+    Properties:
+      InstanceArn: !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}
+      SecurityProfileName: !Sub Horizon Supervisor - ${EnvironmentName}
+      Description: Supervisor access to all configured Horizon Case categories.
+      Permissions: ['Cases.Create', 'Cases.View', 'Cases.Edit']
+      TagRestrictedResources: []
+      AllowedAccessControlTags: []
+      Tags:
+        - Key: Project
+          Value: horizon-residential
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  CasesConfigurationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub horizon-${EnvironmentName}-connect-cases-cfn
+      CodeUri: ../../..
+      Handler: infrastructure.custom_resources.connect_cases.handler
+      Runtime: python3.12
+      Timeout: 60
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - connect:AssociatePhoneNumberContactFlow
+                - connect:DisassociatePhoneNumberContactFlow
+              Resource:
+                - !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}/*
+                - !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}
+                - !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:phone-number/*
+            - Effect: Allow
+              Action:
+                - cases:GetTemplate
+                - cases:UpdateTemplate
+              Resource: !Sub arn:${AWS::Partition}:cases:${AWS::Region}:${AWS::AccountId}:domain/*
+
+  HorizonPhoneFlowAssociation:
+    Type: AWS::CloudFormation::CustomResource
+    Condition: HasPhoneNumber
+    DependsOn: HorizonInboundFlow
+    Properties:
+      ServiceToken: !GetAtt CasesConfigurationFunction.Arn
+      Action: AssociatePhoneFlow
+      InstanceId: !Ref ConnectInstanceId
+      PhoneNumberId: !If
+        - ManagePhoneNumber
+        - !Select [1, !Split ['/', !GetAtt HorizonPhoneNumber.PhoneNumberArn]]
+        - !Ref ConnectPhoneNumberId
+      ContactFlowId: !Select [3, !Split ['/', !GetAtt HorizonInboundFlow.ContactFlowArn]]
+
+Outputs:
+  EnvironmentName: {Value: !Ref EnvironmentName}
+  DeploymentContractVersion: {Value: !Ref DeploymentContractVersion}
+  ReleaseId: {Value: !Ref ReleaseId}
+  ConnectInstanceId: {Value: !Ref ConnectInstanceId}
+  ConnectPhoneNumberId: {Value: !Ref ConnectPhoneNumberId}
+  ConnectPhoneNumber: {Value: !Ref ConnectPhoneNumber}
+  ConnectCsrQueueId: {Value: !Ref ConnectCsrQueueId}
+  ConnectInstanceArn:
+    Value: !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}
+  CasesDomainArn:
+    Value: !GetAtt HorizonCasesDomain.DomainArn
+  CasesDomainId:
+    Value: !GetAtt HorizonCasesDomain.DomainId
+  CasesIntegrationAssociationId:
+    Value: !GetAtt HorizonCasesIntegration.IntegrationAssociationId
+  InboundContactFlowArn:
+    Value: !GetAtt HorizonInboundFlow.ContactFlowArn
+  TextTestContactFlowArn:
+    Value: !GetAtt HorizonTextTestFlow.ContactFlowArn
+  TextTestContactFlowId:
+    Value: !Select [3, !Split ['/', !GetAtt HorizonTextTestFlow.ContactFlowArn]]
+  PhoneNumberArn:
+    Condition: ManagePhoneNumber
+    Value: !GetAtt HorizonPhoneNumber.PhoneNumberArn
+  MaintenanceTemplateId:
+    Value: !GetAtt HorizonMaintenanceTemplate.TemplateId
+  BillingTemplateId:
+    Value: !GetAtt HorizonBillingTemplate.TemplateId
+  LeaseTemplateId:
+    Value: !GetAtt HorizonLeaseTemplate.TemplateId
+  ComplaintTemplateId:
+    Value: !GetAtt HorizonComplaintTemplate.TemplateId
+  PropertyApiUrl:
+    Value: !Ref PropertyApiUrl
+  CustomerProfilesDomainName:
+    Value: !Ref HorizonCustomerProfilesDomain
+  VoiceAgentBotId:
+    Value: !Ref HorizonVoiceAgentBot
+  VoiceAgentBotArn:
+    Value: !GetAtt HorizonVoiceAgentBot.Arn
+  VoiceAgentAliasArn:
+    Value: !GetAtt HorizonVoiceAgentAlias.Arn
+  VoiceAgentFunctionArn:
+    Value: !GetAtt HorizonVoiceAgentFunction.Arn
+  MaintenanceSecurityProfileArn:
+    Value: !GetAtt HorizonMaintenanceSecurityProfile.SecurityProfileArn
+  BillingSecurityProfileArn:
+    Value: !GetAtt HorizonBillingSecurityProfile.SecurityProfileArn
+  LeaseSecurityProfileArn:
+    Value: !GetAtt HorizonLeaseSecurityProfile.SecurityProfileArn
+  SupervisorSecurityProfileArn:
+    Value: !GetAtt HorizonSupervisorSecurityProfile.SecurityProfileArn

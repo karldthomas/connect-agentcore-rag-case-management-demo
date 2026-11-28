@@ -1,0 +1,76 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Horizon post-interaction worker and durable workflow boundary.
+
+Parameters:
+  EnvironmentName: {Type: String}
+  DeploymentContractVersion: {Type: String}
+  ReleaseId: {Type: String, Default: local}
+  ConnectInstanceId: {Type: String, Default: ''}
+  ConnectPhoneNumberId: {Type: String, Default: ''}
+  ConnectPhoneNumber: {Type: String, Default: ''}
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64]
+    Timeout: 30
+
+Resources:
+  HorizonWorkflowWorker:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub horizon-${EnvironmentName}-workflow-worker
+      CodeUri: ../../..
+      Handler: apps.workflow.worker.handler
+      Description: Idempotent post-interaction enrichment and case-writeback worker.
+      Policies:
+        - AWSLambdaBasicExecutionRole
+        - DynamoDBCrudPolicy:
+            TableName: !Sub horizon-${EnvironmentName}-interactions
+        - DynamoDBCrudPolicy:
+            TableName: !Sub horizon-${EnvironmentName}-case-links
+      Environment:
+        Variables:
+          HORIZON_ENVIRONMENT: !Ref EnvironmentName
+          HORIZON_INTERACTION_TABLE: !Sub horizon-${EnvironmentName}-interactions
+          HORIZON_CASE_LINK_TABLE: !Sub horizon-${EnvironmentName}-case-links
+
+  HorizonPostInteractionStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub horizon-${EnvironmentName}-post-interaction
+      Definition:
+        StartAt: EnrichInteraction
+        States:
+          EnrichInteraction:
+            Type: Task
+            Resource: !GetAtt HorizonWorkflowWorker.Arn
+            Parameters:
+              stage: enrich
+              contact_id.$: $.contact_id
+              case_id.$: $.case_id
+            ResultPath: $.enrichment
+            Next: WriteCaseLink
+          WriteCaseLink:
+            Type: Task
+            Resource: !GetAtt HorizonWorkflowWorker.Arn
+            Parameters:
+              stage: writeback
+              contact_id.$: $.contact_id
+              case_id.$: $.case_id
+            ResultPath: $.writeback
+            End: true
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref HorizonWorkflowWorker
+
+Outputs:
+  EnvironmentName: {Value: !Ref EnvironmentName}
+  DeploymentContractVersion: {Value: !Ref DeploymentContractVersion}
+  ReleaseId: {Value: !Ref ReleaseId}
+  ConnectInstanceId: {Value: !Ref ConnectInstanceId}
+  ConnectPhoneNumberId: {Value: !Ref ConnectPhoneNumberId}
+  ConnectPhoneNumber: {Value: !Ref ConnectPhoneNumber}
+  WorkflowWorkerArn: {Value: !GetAtt HorizonWorkflowWorker.Arn}
+  PostInteractionStateMachineArn: {Value: !GetAtt HorizonPostInteractionStateMachine.Arn}

@@ -1,0 +1,35 @@
+version: 1
+name: horizon
+stack_name_pattern: "{name}-{environment}-{id}"
+
+stacks:
+  - id: 00-foundation
+    template: stacks/00-foundation.yaml
+    depends_on: []
+  - id: 01-state
+    template: stacks/01-state.yaml
+    depends_on: [00-foundation]
+  - id: 02-property-system
+    template: stacks/02-property-system.yaml
+    depends_on: [01-state]
+  - id: 03-knowledge
+    template: stacks/03-knowledge.yaml
+    depends_on: [01-state]
+  - id: 04-connect
+    template: stacks/04-connect.yaml
+    depends_on: [00-foundation]
+  - id: 05-agentcore
+    template: stacks/05-agentcore.yaml
+    depends_on: [00-foundation, 02-property-system, 03-knowledge, 04-connect]
+  - id: 06-connect-config
+    template: stacks/06-connect-config.yaml
+    depends_on: [01-state, 02-property-system, 03-knowledge, 04-connect, 05-agentcore]
+  - id: 07-workflow
+    template: stacks/07-workflow.yaml
+    depends_on: [01-state, 02-property-system, 04-connect, 05-agentcore, 06-connect-config]
+  - id: 08-application
+    template: stacks/08-application.yaml
+    depends_on: [01-state, 02-property-system, 03-knowledge, 04-connect, 05-agentcore, 06-connect-config, 07-workflow]
+  - id: 10-observability
+    template: stacks/10-observability.yaml
+    depends_on: [01-state, 04-connect, 05-agentcore, 07-workflow, 08-application]

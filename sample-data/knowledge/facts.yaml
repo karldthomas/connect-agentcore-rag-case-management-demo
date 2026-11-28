@@ -1,0 +1,576 @@
+version: 1
+audience: resident
+documents:
+  - id: kb-coverage-hvac-filter
+    title: HVAC filter replacement
+    category: coverage
+    summary: General guidance for replacing a standard HVAC air filter.
+    answer: >-
+      Standard HVAC filter replacement is normally routine resident maintenance. A
+      maintenance request may be appropriate when the filter housing is damaged,
+      the correct filter size is not available, or the system cannot operate after
+      a safe filter replacement.
+    steps:
+      - Turn the thermostat off before opening the filter compartment.
+      - Use the size printed on the existing filter or the filter housing.
+      - Install the filter with the airflow arrow pointing toward the equipment.
+      - Close the compartment and restore the thermostat setting.
+    escalation: Ask for maintenance help if the filter compartment or equipment is damaged.
+    keywords: [air filter, HVAC, heating, cooling, filter size]
+    case_candidate: true
+
+  - id: kb-coverage-hvac-system
+    title: HVAC system repair coverage
+    category: coverage
+    summary: General guidance for a heating or cooling system that is not operating normally.
+    answer: >-
+      Heating and cooling equipment that is part of the home may be eligible for a
+      maintenance review when it is not working as expected. Coverage and timing
+      depend on the equipment and the reported condition. A specialist can confirm
+      the next step after the issue is documented.
+    steps:
+      - Check that the thermostat has power and is set to the desired mode.
+      - Confirm that the circuit breaker has not tripped.
+      - Check that the air filter is installed correctly and is not blocked.
+      - Stop troubleshooting and request help if there is smoke, a burning odor, or exposed wiring.
+    escalation: Treat smoke, burning odors, or exposed wiring as a safety escalation.
+    keywords: [HVAC repair, furnace, air conditioning, thermostat, heating]
+    case_candidate: true
+
+  - id: kb-coverage-plumbing-fixture
+    title: Plumbing fixture repair coverage
+    category: coverage
+    summary: General guidance for leaks or failures at sinks, toilets, and similar fixtures.
+    answer: >-
+      A leaking or unusable plumbing fixture can generally be submitted for a
+      maintenance review. The response depends on the source of the leak, the
+      fixture condition, and whether water can be safely contained while service is
+      arranged.
+    steps:
+      - Move items away from the water if it is safe to do so.
+      - Close the local shutoff valve for a fixture leak when the valve is accessible.
+      - Use a container or towel to limit minor water spread.
+      - Report active or spreading water immediately.
+    escalation: Active or spreading water requires urgent maintenance handling.
+    keywords: [plumbing, sink, toilet, faucet, leak]
+    case_candidate: true
+
+  - id: kb-coverage-electrical-outlet
+    title: Electrical outlet repair coverage
+    category: coverage
+    summary: General guidance for an outlet or switch that is not working.
+    answer: >-
+      A non-working outlet or switch may be eligible for a maintenance review. Do
+      not remove covers or attempt wiring repairs. A qualified technician should
+      inspect repeated trips, heat, damage, or other electrical symptoms.
+    steps:
+      - Unplug devices from the affected outlet.
+      - Check the relevant breaker only if there is no heat, smoke, or visible damage.
+      - Do not use an outlet that is hot, discolored, wet, or sparking.
+      - Describe the affected outlet and any safety symptoms when requesting help.
+    escalation: Sparks, smoke, heat, or a burning odor require immediate safety handling.
+    keywords: [electrical, outlet, switch, breaker, power]
+    case_candidate: true
+
+  - id: kb-coverage-appliance-repair
+    title: Appliance repair coverage
+    category: coverage
+    summary: General guidance for a supplied appliance that is not operating correctly.
+    answer: >-
+      A supplied appliance that is not operating correctly may be eligible for a
+      maintenance review. The service team will confirm whether the appliance is
+      part of the home, whether a simple reset is safe, and what service response is
+      appropriate.
+    steps:
+      - Stop using the appliance if it is leaking, smoking, sparking, or unusually hot.
+      - Record the appliance type and the symptom without opening panels.
+      - Check only the normal user controls described by the appliance label.
+      - Request maintenance help when the appliance remains unusable.
+    escalation: Fire, smoke, sparks, or an active leak takes priority over routine appliance service.
+    keywords: [appliance, refrigerator, dishwasher, range, washer]
+    case_candidate: true
+
+  - id: kb-coverage-water-heater
+    title: Water heater service coverage
+    category: coverage
+    summary: General guidance for hot-water loss or a water-heater concern.
+    answer: >-
+      Loss of hot water or an issue with a supplied water heater can be submitted
+      for maintenance review. Do not open the heater or change gas, electrical, or
+      temperature controls. Leaking equipment or a gas odor requires urgent safety
+      handling.
+    steps:
+      - Confirm whether the issue affects all hot-water fixtures.
+      - Avoid touching damaged equipment or standing water near electrical parts.
+      - Note whether there is a leak, unusual noise, or odor.
+      - Submit the issue for maintenance review.
+    escalation: A gas odor, active leak, or electrical hazard requires urgent handling.
+    keywords: [water heater, hot water, plumbing, leak, gas]
+    case_candidate: true
+
+  - id: kb-coverage-pest-control
+    title: Pest-control service coverage
+    category: coverage
+    summary: General guidance for reporting a recurring pest concern.
+    answer: >-
+      A recurring pest concern may be eligible for a maintenance review, especially
+      when it appears related to the building or a shared area. Do not apply
+      hazardous chemicals or disturb nests. Service staff can determine the safe
+      response and any preparation needed.
+    steps:
+      - Keep food sealed and remove ordinary sources of moisture when practical.
+      - Record the location and type of activity without approaching an animal or nest.
+      - Keep children and animals away from suspected nests or treatment areas.
+      - Request service when the issue continues or presents a safety concern.
+    escalation: Stinging insects, rodents in living areas, or a suspected hazardous species need prompt review.
+    keywords: [pest, insects, rodents, treatment, building]
+    case_candidate: true
+
+  - id: kb-coverage-appliance-maintenance
+    title: Resident appliance maintenance responsibilities
+    category: coverage
+    summary: General guidance for routine care of supplied appliances.
+    answer: >-
+      Residents are generally expected to use supplied appliances normally and keep
+      accessible filters, screens, and surfaces reasonably clean. Repairs beyond
+      ordinary user care should be reported instead of being attempted by the
+      resident.
+    steps:
+      - Follow the operating and cleaning instructions printed on the appliance.
+      - Keep vents and accessible filters clear of ordinary debris.
+      - Do not remove panels or bypass safety switches.
+      - Report damage or a continuing failure as a maintenance issue.
+    escalation: Stop using an appliance with smoke, sparks, an active leak, or abnormal heat.
+    keywords: [appliance care, cleaning, filter, maintenance responsibility]
+    case_candidate: false
+
+  - id: kb-emergency-gas-odor
+    title: Gas odor safety response
+    category: emergency
+    summary: Immediate safety guidance for a suspected gas odor.
+    answer: >-
+      A suspected gas odor is a safety emergency. Leave the affected area if it is
+      safe to do so, avoid flames and electrical switches, and contact the local
+      emergency service or utility emergency line from a safe location. Routine
+      maintenance chat is not a substitute for emergency response.
+    steps:
+      - Do not light matches, smoke, or operate electrical switches in the affected area.
+      - Leave the area and help others leave if it is safe.
+      - Contact the appropriate emergency service or utility emergency line from outside the area.
+      - After safety help is engaged, report the property issue through the normal maintenance channel.
+    escalation: Always escalate a suspected gas odor as an emergency before routine service.
+    keywords: [gas odor, emergency, safety, smell, utility]
+    case_candidate: false
+
+  - id: kb-emergency-active-water-leak
+    title: Active water leak response
+    category: emergency
+    summary: Immediate guidance for water that is actively spreading or cannot be contained.
+    answer: >-
+      An active or spreading water leak needs urgent attention to reduce damage and
+      safety risk. If it is safe, close the local shutoff valve and move belongings
+      away from the water. Do not touch electrical equipment or standing water near
+      a power source.
+    steps:
+      - Move people away from the affected area when needed.
+      - Close an accessible local shutoff valve only if it is safe.
+      - Keep away from electrical equipment and wet outlets.
+      - Contact the urgent maintenance channel and describe the source and spread.
+    escalation: Water near electrical equipment or a leak that cannot be contained requires urgent escalation.
+    keywords: [water leak, flooding, pipe, emergency, shutoff]
+    case_candidate: true
+
+  - id: kb-emergency-electrical-sparks
+    title: Electrical sparks or burning odor
+    category: emergency
+    summary: Immediate safety guidance for sparks, smoke, heat, or a burning electrical odor.
+    answer: >-
+      Sparks, smoke, unusual heat, or a burning electrical odor require immediate
+      safety action. Stop using the affected equipment or outlet, move away from the
+      hazard, and contact the appropriate emergency service if there is fire or
+      immediate danger.
+    steps:
+      - Do not touch the affected outlet, switch, appliance, or wiring.
+      - Move people away from the hazard.
+      - Contact emergency services for smoke, fire, or immediate danger.
+      - Report the building issue only after the immediate safety risk is addressed.
+    escalation: Fire, smoke, or immediate danger takes priority over a maintenance Case.
+    keywords: [sparks, smoke, burning odor, electrical, fire]
+    case_candidate: false
+
+  - id: kb-emergency-no-heat
+    title: No heat during cold weather
+    category: emergency
+    summary: Safety guidance for loss of heat when cold conditions create a risk.
+    answer: >-
+      A loss of heat during cold conditions should be reported promptly. Protect
+      people and animals from unsafe temperatures, use only safe supplemental heat
+      sources, and never use an oven or outdoor fuel-burning device to heat a room.
+      The service priority depends on conditions and available safe alternatives.
+    steps:
+      - Check the thermostat and breaker only when there are no electrical or burning symptoms.
+      - Keep doors closed to retain warmth and protect vulnerable occupants.
+      - Use approved supplemental heat exactly as directed and keep it clear of materials.
+      - Contact the urgent maintenance channel with the current conditions.
+    escalation: Unsafe temperatures, vulnerable occupants, or a fuel odor require urgent escalation.
+    keywords: [no heat, cold weather, furnace, heater, emergency]
+    case_candidate: true
+
+  - id: kb-emergency-fire-smoke
+    title: Fire or smoke response
+    category: emergency
+    summary: Immediate guidance for fire, smoke, or an active alarm condition.
+    answer: >-
+      Fire or significant smoke is an emergency. Leave the area, activate the
+      building alarm when safe, and contact emergency services. Do not remain in the
+      conversation to create a routine maintenance request while people are at risk.
+    steps:
+      - Leave the affected area and use the safest available exit.
+      - Activate the alarm or alert others when it is safe.
+      - Contact emergency services from a safe location.
+      - Report property damage through the normal channel after the emergency response.
+    escalation: Emergency services take priority over all maintenance and knowledge requests.
+    keywords: [fire, smoke, alarm, emergency, evacuation]
+    case_candidate: false
+
+  - id: kb-emergency-elevator-entrapment
+    title: Elevator entrapment response
+    category: emergency
+    summary: Immediate guidance for someone stuck in an elevator.
+    answer: >-
+      Someone stuck in an elevator should use the elevator emergency call button or
+      phone, remain calm, and follow the responding service instructions. Do not try
+      to force doors open or climb out. Report a separate maintenance concern after
+      the trapped person is safe.
+    steps:
+      - Use the elevator emergency call button or phone.
+      - State the elevator location and whether anyone is injured.
+      - Stay inside until trained responders provide instructions.
+      - Contact property maintenance for follow-up after the immediate response.
+    escalation: Entrapment or injury requires immediate emergency handling.
+    keywords: [elevator, trapped, entrapment, emergency, alarm]
+    case_candidate: false
+
+  - id: kb-service-submit-request
+    title: How to submit a maintenance request
+    category: service_process
+    summary: The information needed to start a maintenance request.
+    answer: >-
+      A useful maintenance request describes what is not working, where it is, when
+      it began, and whether the condition is getting worse. Include safety details
+      and any steps already tried. The service team can then determine priority and
+      whether a technician visit is needed.
+    steps:
+      - Describe the symptom in plain language.
+      - Identify the room or general area without sharing unrelated personal information.
+      - State when the issue started and whether it is intermittent or continuous.
+      - Explain any immediate safety concern or access limitation.
+    escalation: Include emergency or spreading conditions first so they are not treated as routine.
+    keywords: [maintenance request, submit, issue description, service]
+    case_candidate: true
+
+  - id: kb-service-response-time
+    title: Maintenance response timing
+    category: service_process
+    summary: General guidance about service priority and response timing.
+    answer: >-
+      Routine maintenance requests are generally reviewed within one business day,
+      and a technician visit is commonly scheduled within two to five business
+      days when a visit is needed. Timing depends on safety risk, impact on
+      essential services, and technician availability. Emergency conditions are
+      handled through the urgent safety path, and the service team confirms the
+      actual appointment window after review.
+    steps:
+      - Clearly label safety risks and loss of essential services.
+      - Keep the contact channel available for scheduling questions.
+      - Follow any preparation instructions before the service window.
+      - Ask for a status update if the confirmed window needs attention.
+    escalation: A condition that becomes unsafe should be reported again as urgent.
+    keywords: [response time, priority, scheduling, technician, service window]
+    case_candidate: false
+
+  - id: kb-service-prepare-technician
+    title: Preparing for a technician visit
+    category: service_process
+    summary: General preparation steps for a scheduled maintenance visit.
+    answer: >-
+      Before a technician visit, clear reasonable access to the affected equipment,
+      secure pets, and keep the reported symptom available for review. Do not remove
+      panels or perform repairs to prepare the area. Follow the confirmed scheduling
+      instructions if they differ from this general guidance.
+    steps:
+      - Clear ordinary items from the work area.
+      - Secure pets and keep children away from the work area.
+      - Keep the reported symptom and any safe observations available.
+      - Avoid making changes that could create a new hazard.
+    escalation: Tell the service team about access, safety, or accommodation needs before the visit.
+    keywords: [technician, visit, preparation, access, pets]
+    case_candidate: false
+
+  - id: kb-service-access-instructions
+    title: Providing service access instructions
+    category: service_process
+    summary: General guidance for safe access instructions.
+    answer: >-
+      Access instructions should be specific enough for the service team to reach
+      the affected area safely. Share only the minimum necessary information through
+      the approved service channel. Do not place keys, access codes, or security
+      credentials in a public message.
+    steps:
+      - State whether an adult will be present or whether another approved access method is needed.
+      - Describe the affected area and any access restrictions.
+      - Use the approved secure channel for sensitive access details.
+      - Notify the service team if the instructions change.
+    escalation: Never share access codes or credentials in an unapproved chat or document.
+    keywords: [access, entry, technician, keys, security]
+    case_candidate: false
+
+  - id: kb-service-reschedule
+    title: Rescheduling a service visit
+    category: service_process
+    summary: General guidance for changing a maintenance appointment.
+    answer: >-
+      A scheduled service visit can usually be reviewed for rescheduling through
+      the service channel that confirmed it. Provide the existing appointment
+      details and a preferred availability window. A new time is not confirmed until
+      the service team accepts the change.
+    steps:
+      - Contact the service channel as soon as the conflict is known.
+      - State the affected issue and the confirmed visit window.
+      - Offer one or more reasonable availability windows.
+      - Wait for confirmation before assuming the visit changed.
+    escalation: If the issue becomes unsafe while waiting for a new time, report the new risk immediately.
+    keywords: [reschedule, appointment, service visit, availability]
+    case_candidate: false
+
+  - id: kb-service-after-hours
+    title: After-hours maintenance requests
+    category: service_process
+    summary: General guidance for service requests outside normal office hours.
+    answer: >-
+      After-hours requests should use the urgent service channel when a condition is
+      unsafe, actively damaging the home, or affecting an essential service. A
+      routine request can be submitted for the next service review. Emergency
+      services remain the correct first contact for immediate danger.
+    steps:
+      - Use the urgent channel for active hazards or essential-service loss.
+      - Use emergency services for fire, gas odor, or immediate danger.
+      - Leave routine details for the normal maintenance request path.
+      - Keep the description focused on current facts and safety impact.
+    escalation: Do not wait for normal office hours when there is immediate danger or active damage.
+    keywords: [after hours, urgent maintenance, emergency, routine request]
+    case_candidate: true
+
+  - id: kb-troubleshooting-reset-breaker
+    title: Safe breaker reset check
+    category: troubleshooting
+    summary: A limited, safe check for a tripped circuit breaker.
+    answer: >-
+      If one outlet or appliance loses power, a tripped breaker may be the cause.
+      Only check the breaker when there is no smoke, heat, burning odor, water, or
+      visible damage. Do not repeatedly reset a breaker that trips again.
+    steps:
+      - Unplug devices from the affected circuit.
+      - Check the breaker panel only if the area is dry and appears safe.
+      - Move a tripped breaker fully off and then on once.
+      - Request maintenance help if it trips again or power remains off.
+    escalation: Repeated trips, heat, smoke, sparks, or water require urgent escalation.
+    keywords: [breaker, power outage, outlet, electrical, reset]
+    case_candidate: true
+
+  - id: kb-troubleshooting-thermostat
+    title: Basic thermostat checks
+    category: troubleshooting
+    summary: Limited checks for a thermostat that does not seem to control temperature.
+    answer: >-
+      A thermostat concern may be caused by an incorrect mode, a low display, or a
+      tripped breaker. Check only normal user settings and do not open the thermostat
+      or equipment. If the system still does not respond, request maintenance help.
+    steps:
+      - Confirm the desired heat or cool mode and temperature setting.
+      - Check whether the display has power.
+      - Check the related breaker only if there is no safety symptom.
+      - Stop and request service if the system does not respond.
+    escalation: Burning odor, smoke, exposed wiring, or unsafe temperatures require urgent handling.
+    keywords: [thermostat, HVAC, temperature, heating, cooling]
+    case_candidate: true
+
+  - id: kb-troubleshooting-clogged-drain
+    title: Basic clogged-drain checks
+    category: troubleshooting
+    summary: Limited checks for a slow or clogged sink drain.
+    answer: >-
+      For a minor sink drain clog, remove visible debris and try a normal plunger
+      if the fixture is otherwise safe. Do not mix chemical drain products or use
+      them when the contents of the pipe are unknown. Report a recurring or
+      worsening clog for maintenance review.
+    steps:
+      - Remove visible debris without reaching into unsafe areas.
+      - Try a standard plunger with appropriate water in the basin.
+      - Do not mix or add chemical drain products.
+      - Report a leak, backup, or recurring clog.
+    escalation: A backup, leak, sewage odor, or spreading water needs prompt review.
+    keywords: [drain, sink, clog, plumbing, backup]
+    case_candidate: true
+
+  - id: kb-troubleshooting-running-toilet
+    title: Basic running-toilet checks
+    category: troubleshooting
+    summary: Limited checks for a toilet that continues to run.
+    answer: >-
+      A continuously running toilet may have a float or flapper problem. Confirm
+      that the handle is not stuck and, if safe, close the local shutoff valve until
+      service can review the fixture. Do not force a valve or remove the tank
+      mechanism if it is damaged.
+    steps:
+      - Confirm the handle returns to its normal position.
+      - Listen for continuous water flow after the tank refills.
+      - Close the local shutoff valve only if it turns normally and the area is safe.
+      - Request maintenance help for a continuing run or any leak.
+    escalation: Water escaping the fixture or an unresponsive shutoff valve needs prompt review.
+    keywords: [toilet, running, water, plumbing, shutoff]
+    case_candidate: true
+
+  - id: kb-troubleshooting-refrigerator
+    title: Basic refrigerator checks
+    category: troubleshooting
+    summary: Limited checks for a refrigerator that is not cooling normally.
+    answer: >-
+      If a refrigerator is not cooling, confirm that it has power, the door closes,
+      and the vents are not blocked by stored items. Do not remove panels or work on
+      refrigerant components. Request service if safe checks do not restore normal
+      operation or food safety is affected.
+    steps:
+      - Confirm the appliance is plugged in and the outlet has power.
+      - Confirm the door closes and the interior vents are not blocked.
+      - Keep the door closed while waiting for service when practical.
+      - Report leaking water, unusual heat, smoke, or a continuing temperature issue.
+    escalation: Smoke, unusual heat, an active leak, or unsafe food storage needs prompt handling.
+    keywords: [refrigerator, cooling, appliance, freezer, food]
+    case_candidate: true
+
+  - id: kb-troubleshooting-garbage-disposal
+    title: Basic garbage-disposal checks
+    category: troubleshooting
+    summary: Limited checks for a garbage disposal that will not run.
+    answer: >-
+      A garbage disposal that will not run should be left off until the cause is
+      understood. Never place a hand in the disposal. A resident may check the wall
+      switch and the reset button only according to the appliance instructions, and
+      should request service if the unit hums, leaks, or remains inoperable.
+    steps:
+      - Turn the switch off and keep hands out of the disposal.
+      - Remove only visible loose material with a tool while power is off, if safe.
+      - Use the reset button only as described by the appliance instructions.
+      - Request maintenance help for a hum, leak, jam, or repeated failure.
+    escalation: A leak, exposed wiring, or a unit that remains energized needs prompt review.
+    keywords: [garbage disposal, sink, jam, appliance, plumbing]
+    case_candidate: true
+
+  - id: kb-faq-rent-maintenance
+    title: Rent questions versus maintenance questions
+    category: faq
+    summary: How to distinguish an account question from a home-repair request.
+    answer: >-
+      Questions about balances, payment records, or account terms belong in the
+      account-support path. Questions about a broken fixture, appliance, heating,
+      cooling, plumbing, or electrical condition belong in the maintenance path.
+      Some conversations contain both and should be handled as separate requests.
+    steps:
+      - Describe the account question separately from any physical home issue.
+      - Use the maintenance path for a repair or safety condition.
+      - Do not include payment details in a maintenance description.
+      - Ask for a specialist when the request crosses both areas.
+    escalation: Account policy and lease interpretation require the authorized support team.
+    keywords: [rent, account, maintenance, lease, payment]
+    case_candidate: false
+
+  - id: kb-faq-service-status
+    title: Checking maintenance service status
+    category: faq
+    summary: General guidance for asking about an existing service request.
+    answer: >-
+      A service-status question should reference the existing maintenance request or
+      confirmed service window through the approved channel. The service team can
+      confirm current status, scheduling, and follow-up steps. Do not create a second
+      request solely to ask for an update.
+    steps:
+      - Use the same approved channel when possible.
+      - Describe the issue and the confirmed service window.
+      - Ask for the current status or next action.
+      - Keep the original request reference so updates remain linked.
+    escalation: If the condition has worsened or become unsafe, report the new risk explicitly.
+    keywords: [service status, maintenance request, update, appointment]
+    case_candidate: false
+
+  - id: kb-faq-recurring-issue
+    title: Reporting a recurring maintenance issue
+    category: faq
+    summary: How to report a problem that returns after a prior repair.
+    answer: >-
+      A recurring issue should be linked to the existing service history when
+      possible. Describe what returned, when it returned, and what changed after the
+      previous visit. This helps the service team avoid creating an unrelated
+      duplicate request.
+    steps:
+      - Reference the original issue or service visit through the approved channel.
+      - State the new symptom and when it returned.
+      - Explain whether the issue is intermittent or continuous.
+      - Report any new safety impact separately.
+    escalation: A new urgent symptom should be handled as urgent even when a prior request exists.
+    keywords: [recurring issue, repeat repair, service history, duplicate request]
+    case_candidate: true
+
+  - id: kb-faq-accessibility-accommodation
+    title: Accessibility and service accommodations
+    category: faq
+    summary: General guidance for requesting an accommodation during service.
+    answer: >-
+      Residents can ask the authorized service team to record an accessibility or
+      communication accommodation for a visit. Share only the information needed to
+      arrange the accommodation. The service team can confirm what can be supported
+      and whether another specialist should respond.
+    steps:
+      - State the accommodation needed for communication or access.
+      - Use the approved service channel so the request is handled securely.
+      - Ask for confirmation that the accommodation is linked to the visit.
+      - Notify the team if the requirement changes.
+    escalation: A safety-related access limitation should be communicated before service is scheduled.
+    keywords: [accessibility, accommodation, communication, service visit]
+    case_candidate: false
+
+  - id: kb-out-of-scope-legal-dispute
+    title: Legal or lease dispute questions
+    category: out_of_scope
+    summary: Routing guidance for legal advice or lease interpretation.
+    answer: >-
+      General maintenance guidance cannot provide legal advice, interpret a lease,
+      or resolve a dispute. Those questions should be routed to the authorized
+      account or property-support team. A separate physical repair or safety issue
+      can still be reported through the maintenance path.
+    steps:
+      - Separate the legal or account question from any physical repair issue.
+      - Use the authorized support channel for lease or dispute questions.
+      - Do not share confidential legal documents in an open knowledge interaction.
+      - Report an immediate safety condition through the urgent path.
+    escalation: Route legal, lease, or dispute questions to an authorized human team.
+    keywords: [legal, lease, dispute, notice, account policy]
+    case_candidate: false
+
+  - id: kb-out-of-scope-utility-outage
+    title: Utility-provider outage questions
+    category: out_of_scope
+    summary: Routing guidance for a community-wide utility outage.
+    answer: >-
+      A utility-provider outage may need to be reported to the local utility or
+      emergency service first, depending on the condition. Property maintenance can
+      review building equipment when the issue is limited to the home or building.
+      This knowledge base cannot confirm a utility provider's outage status.
+    steps:
+      - Check the approved utility outage channel for a community-wide event.
+      - Report building-specific equipment symptoms through maintenance.
+      - Describe whether nearby areas are also affected when known.
+      - Use emergency services for immediate danger.
+    escalation: A gas odor, fire, exposed wiring, or other immediate danger requires emergency handling.
+    keywords: [utility outage, power outage, water outage, provider, community]
+    case_candidate: false

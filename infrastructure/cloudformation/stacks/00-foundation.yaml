@@ -1,0 +1,23 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Horizon shared deployment foundation.
+
+Parameters:
+  EnvironmentName: {Type: String}
+  DeploymentContractVersion: {Type: String}
+  ReleaseId: {Type: String, Default: local}
+  ConnectInstanceId: {Type: String, Default: ''}
+  ConnectPhoneNumberId: {Type: String, Default: ''}
+  ConnectPhoneNumber: {Type: String, Default: ''}
+
+Outputs:
+  EnvironmentName: {Value: !Ref EnvironmentName}
+  DeploymentContractVersion: {Value: !Ref DeploymentContractVersion}
+  ReleaseId: {Value: !Ref ReleaseId}
+  ConnectInstanceId: {Value: !Ref ConnectInstanceId}
+  ConnectPhoneNumberId: {Value: !Ref ConnectPhoneNumberId}
+  ConnectPhoneNumber: {Value: !Ref ConnectPhoneNumber}
+
+Resources:
+  DeploymentMarker:
+    Type: AWS::CloudFormation::WaitConditionHandle
+

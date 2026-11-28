@@ -1,0 +1,532 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import yaml
+
+from infrastructure.custom_resources.connect_cases import _handle
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class CloudFormationLoader(yaml.SafeLoader):
+    """Parse intrinsic functions as opaque values for structural assertions."""
+
+
+def _intrinsic(loader: yaml.Loader, node: yaml.Node):
+    if isinstance(node, yaml.ScalarNode):
+        return loader.construct_scalar(node)
+    if isinstance(node, yaml.SequenceNode):
+        return loader.construct_sequence(node)
+    return loader.construct_mapping(node)
+
+
+for _tag in (
+    "!Ref",
+    "!Sub",
+    "!GetAtt",
+    "!Select",
+    "!Split",
+    "!If",
+    "!Equals",
+    "!Not",
+    "!And",
+    "!Or",
+    "!Condition",
+):
+    CloudFormationLoader.add_constructor(_tag, _intrinsic)
+
+
+def test_horizon_flow_asset_is_valid_connect_flow() -> None:
+    payload = json.loads((ROOT / "connect" / "flows" / "horizon-inbound.json").read_text())
+    assert payload["Version"] == "2019-10-30"
+    assert payload["StartAction"] in {action["Identifier"] for action in payload["Actions"]}
+    assert {action["Type"] for action in payload["Actions"]} >= {
+        "MessageParticipant",
+        "ConnectParticipantWithLexBot",
+        "DisconnectParticipant",
+    }
+    lex_action = next(action for action in payload["Actions"] if action["Type"] == "ConnectParticipantWithLexBot")
+    assert lex_action["Parameters"]["LexSessionAttributes"]["phoneNumber"] == "$.CustomerEndpoint.Address"
+    check_success = next(action for action in payload["Actions"] if action["Identifier"] == "horizon-voice-check-success")
+    assert check_success["Type"] == "Compare"
+    assert check_success["Parameters"]["ComparisonValue"] == "$.Lex.DialogState"
+    assert check_success["Transitions"]["NextAction"] == "horizon-voice-check-escalation"
+    assert check_success["Transitions"]["Conditions"][0]["Condition"]["Operands"] == ["Fulfilled"]
+    assert any(action["Type"] == "InvokeLambdaFunction" for action in payload["Actions"])
+    assert any(action["Type"] == "TransferContactToQueue" for action in payload["Actions"])
+
+
+def test_connect_cases_stack_declares_native_resources() -> None:
+    template = yaml.load(
+        (ROOT / "infrastructure/cloudformation/stacks/06-connect-config.yaml").read_text(),
+        Loader=CloudFormationLoader,
+    )
+    resource_types = {resource["Type"] for resource in template["Resources"].values()}
+    assert "AWS::Cases::Domain" in resource_types
+    assert "AWS::Cases::Field" in resource_types
+    assert "AWS::Cases::Layout" in resource_types
+    assert "AWS::Cases::Template" in resource_types
+    assert "AWS::CustomerProfiles::Domain" in resource_types
+    assert "AWS::Connect::ContactFlow" in resource_types
+    assert "AWS::Connect::IntegrationAssociation" in resource_types
+    assert "AWS::Connect::SecurityProfile" in resource_types
+    assert "AWS::Lex::Bot" in resource_types
+    assert "AWS::Lex::BotVersion" in resource_types
+    assert "AWS::Lex::BotAlias" in resource_types
+    for resource_name in (
+        "HorizonWorkOrderStatus",
+        "HorizonScheduledFor",
+        "HorizonTechnician",
+        "HorizonCallbackPhone",
+    ):
+        assert template["Resources"][resource_name]["Type"] == "AWS::Cases::Field"
+    layout = template["Resources"]["HorizonCaseLayout"]["Properties"]["Content"]["Basic"]
+    layout_field_ids = [
+        field["Id"]
+        for panel in (layout["TopPanel"], layout["MoreInfo"])
+        for section in panel["Sections"]
+        for field in section["FieldGroup"]["Fields"]
+    ]
+    assert len(layout_field_ids) == len({str(field_id) for field_id in layout_field_ids})
+    assert template["Resources"]["HorizonVoiceAgentFunction"]["Properties"]["Handler"] == "integrations.voice_agent.handler"
+    voice_policies = template["Resources"]["HorizonVoiceAgentFunction"]["Properties"]["Policies"]
+    voice_statements = [
+        statement
+        for policy in voice_policies
+        if isinstance(policy, dict) and "Statement" in policy
+        for statement in policy["Statement"]
+    ]
+    assert any(
+        statement.get("Action") == "connect:DescribeContact"
+        and "contact/*" in str(statement.get("Resource"))
+        for statement in voice_statements
+    )
+    assert template["Resources"]["HorizonVoiceAgentLambdaIntegration"]["Properties"]["IntegrationType"] == "LAMBDA_FUNCTION"
+    assert template["Resources"]["HorizonVoiceAgentBot"]["Properties"]["AutoBuildBotLocales"] is True
+    voice_settings = template["Resources"]["HorizonVoiceAgentBot"]["Properties"]["BotLocales"][0]["VoiceSettings"]
+    assert voice_settings == {"Engine": "generative", "VoiceId": "Danielle"}
+    bot_intents = template["Resources"]["HorizonVoiceAgentBot"]["Properties"]["BotLocales"][0]["Intents"]
+    assert {intent["Name"] for intent in bot_intents} == {"HorizonRequestIntent", "FallbackIntent"}
+    voice_content = json.loads(template["Resources"]["HorizonInboundFlow"]["Properties"]["Content"])
+    assert voice_content["StartAction"] == "horizon-returning-caller-check"
+    assert all(action["Type"] != "UpdateContactRecordingBehavior" for action in voice_content["Actions"])
+    voice_check_success = next(
+        action for action in voice_content["Actions"] if action["Identifier"] == "horizon-voice-check-success"
+    )
+    assert voice_check_success["Transitions"]["Conditions"][0]["NextAction"] == "horizon-voice-check-knowledge-answer"
+    voice_knowledge_check = next(
+        action for action in voice_content["Actions"] if action["Identifier"] == "horizon-voice-check-knowledge-answer"
+    )
+    assert voice_knowledge_check["Parameters"]["ComparisonValue"] == "$.Lex.SessionAttributes.knowledgeDecision"
+    fallback_intent = next(
+        intent
+        for intent in template["Resources"]["HorizonVoiceAgentBot"]["Properties"]["BotLocales"][0]["Intents"]
+        if intent["Name"] == "FallbackIntent"
+    )
+    assert fallback_intent["FulfillmentCodeHook"] == {"Enabled": True, "IsActive": True}
+    bot_intent = next(
+        intent for intent in bot_intents if intent["Name"] == "HorizonRequestIntent"
+    )
+    assert any(
+        utterance["Utterance"] == "My air conditioner is not working"
+        for utterance in bot_intent["SampleUtterances"]
+    )
+    assert {slot["Name"] for slot in bot_intent.get("Slots", [])} >= {
+        "CallbackNumberChoice",
+        "CallbackNumber",
+    }
+    assert all(slot.get("ValueElicitationSetting", {}).get("SlotConstraint") for slot in bot_intent.get("Slots", []))
+    assert {
+        slot["Name"]: slot["ValueElicitationSetting"]["SlotConstraint"]
+        for slot in bot_intent["Slots"]
+    } == {"CallbackNumberChoice": "Optional", "CallbackNumber": "Optional"}
+    assert all(slot.get("SlotTypeName") != "AMAZON.SearchQuery" for slot in bot_intent.get("Slots", []))
+    text_flow = template["Resources"]["HorizonTextTestFlow"]
+    assert text_flow["Type"] == "AWS::Connect::ContactFlow"
+    text_content = json.loads(text_flow["Properties"]["Content"])
+    assert text_content["StartAction"] == "horizon-chat-returning-caller-check"
+    assert all(action["Type"] != "UpdateContactRecordingBehavior" for action in text_content["Actions"])
+    text_preflight = next(
+        action for action in text_content["Actions"] if action["Identifier"] == "horizon-chat-returning-caller-check"
+    )
+    assert text_preflight["Parameters"]["LambdaInvocationAttributes"]["phoneNumber"] == "+19195550122"
+    text_lex_action = next(
+        action for action in text_content["Actions"] if action["Type"] == "ConnectParticipantWithLexBot"
+    )
+    assert text_lex_action["Parameters"]["LexSessionAttributes"]["channel"] == "chat"
+    assert text_lex_action["Parameters"]["LexSessionAttributes"]["phoneNumber"] == "+19195550122"
+    assert text_lex_action["Parameters"]["LexSessionAttributes"]["callbackNumberChoice"] == "called_from"
+    text_check_success = next(
+        action for action in text_content["Actions"] if action["Identifier"] == "horizon-chat-check-success"
+    )
+    assert text_check_success["Type"] == "Compare"
+    assert text_check_success["Parameters"]["ComparisonValue"] == "$.Lex.DialogState"
+    assert text_check_success["Transitions"]["NextAction"] == "horizon-chat-check-escalation"
+    assert text_check_success["Transitions"]["Conditions"][0]["NextAction"] == "horizon-chat-check-knowledge-answer"
+    text_knowledge_check = next(
+        action for action in text_content["Actions"] if action["Identifier"] == "horizon-chat-check-knowledge-answer"
+    )
+    assert text_knowledge_check["Parameters"]["ComparisonValue"] == "$.Lex.SessionAttributes.knowledgeDecision"
+    assert any(action["Type"] == "InvokeLambdaFunction" for action in text_content["Actions"])
+    assert any(action["Type"] == "TransferContactToQueue" for action in text_content["Actions"])
+    environment = template["Resources"]["HorizonVoiceAgentFunction"]["Properties"]["Environment"]["Variables"]
+    assert environment["HORIZON_CASE_WORK_ORDER_STATUS_FIELD_ID"] == "HorizonWorkOrderStatus.FieldId"
+    assert environment["HORIZON_CASE_SCHEDULED_FOR_FIELD_ID"] == "HorizonScheduledFor.FieldId"
+    assert environment["HORIZON_CASE_TECHNICIAN_FIELD_ID"] == "HorizonTechnician.FieldId"
+    assert environment["HORIZON_CASE_CALLBACK_PHONE_FIELD_ID"] == "HorizonCallbackPhone.FieldId"
+    assert environment["HORIZON_PROPERTY_API_AUTH"] == "aws_iam"
+    assert len(template["Conditions"]["HasManagedPrompts"]) == 4
+    lex_association = template["Resources"]["HorizonLexBotIntegration"]
+    assert lex_association["Type"] == "AWS::Connect::IntegrationAssociation"
+    assert lex_association["Properties"]["IntegrationType"] == "LEX_BOT"
+
+
+def test_knowledge_session_state_and_llm_route_are_declared() -> None:
+    state_template = yaml.load(
+        (ROOT / "infrastructure/cloudformation/stacks/01-state.yaml").read_text(),
+        Loader=CloudFormationLoader,
+    )
+    session_table = state_template["Resources"]["HorizonKnowledgeSessionTable"]
+    assert session_table["Type"] == "AWS::DynamoDB::Table"
+    assert session_table["Properties"]["KeySchema"] == [{"AttributeName": "SessionId", "KeyType": "HASH"}]
+    assert session_table["Properties"]["TimeToLiveSpecification"] == {
+        "AttributeName": "ExpiresAt",
+        "Enabled": True,
+    }
+    assert state_template["Outputs"]["KnowledgeSessionTableName"]["Value"] == "HorizonKnowledgeSessionTable"
+    appconfig_resources = state_template["Resources"]
+    assert appconfig_resources["HorizonAppConfigApplication"]["Type"] == "AWS::AppConfig::Application"
+    assert appconfig_resources["HorizonAppConfigEnvironment"]["Type"] == "AWS::AppConfig::Environment"
+    profile = appconfig_resources["HorizonKnowledgeAgentConfigProfile"]
+    assert profile["Type"] == "AWS::AppConfig::ConfigurationProfile"
+    assert profile["Properties"]["Type"] == "AWS.AppConfig.FeatureFlags"
+    hosted_content = json.loads(
+        appconfig_resources["HorizonKnowledgeAgentConfigVersion"]["Properties"]["Content"]
+    )
+    assert hosted_content["values"]["horizon_knowledge_true_agent"]["enabled"] is False
+    assert appconfig_resources["HorizonKnowledgeAgentConfigDeployment"]["Type"] == "AWS::AppConfig::Deployment"
+    assert state_template["Outputs"]["AppConfigApplicationId"]["Value"] == "HorizonAppConfigApplication"
+    assert state_template["Outputs"]["KnowledgeAgentConfigPath"]["Value"].startswith("/applications/")
+
+    template = yaml.load(
+        (ROOT / "infrastructure/cloudformation/stacks/06-connect-config.yaml").read_text(),
+        Loader=CloudFormationLoader,
+    )
+    function = template["Resources"]["HorizonVoiceAgentFunction"]
+    environment = function["Properties"]["Environment"]["Variables"]
+    assert environment["HORIZON_KNOWLEDGE_BASE_ID"] == "KnowledgeBaseId"
+    assert environment["HORIZON_KNOWLEDGE_SESSION_TABLE_NAME"] == "KnowledgeSessionTableName"
+    assert environment["HORIZON_KNOWLEDGE_AGENTCORE_AGENT_HARNESS_ARN"] == "KnowledgeAgentCoreAgentHarnessArn"
+    assert environment["HORIZON_KNOWLEDGE_AGENT_MODE"] == "bounded"
+    assert "HORIZON_KNOWLEDGE_AGENT_APPCONFIG_PATH" in environment
+    assert environment["AWS_APPCONFIG_EXTENSION_PREFETCH_LIST"] == [
+        "HasKnowledgeAgentAppConfig",
+        "${AppConfigApplicationId}:${AppConfigEnvironmentId}:${KnowledgeAgentConfigProfileId}",
+        "",
+    ]
+    assert function["Properties"]["Architectures"] == ["arm64"]
+    assert "aws-appconfig/lambda-extension/arm64/latest" in function["Properties"]["Layers"][0]
+    assert environment["HORIZON_MAINTENANCE_TRIAGE_PROMPT_ARN"] == "MaintenanceTriagePromptArn"
+    assert environment["HORIZON_KNOWLEDGE_INTAKE_PROMPT_ARN"] == "KnowledgeIntakePromptArn"
+    assert environment["HORIZON_KNOWLEDGE_SYNTHESIS_PROMPT_ARN"] == "KnowledgeSynthesisPromptArn"
+    assert environment["HORIZON_KNOWLEDGE_AGENT_PROMPT_ARN"] == "KnowledgeAgentPromptArn"
+    policy_statements = [
+        statement
+        for policy in function["Properties"]["Policies"]
+        if isinstance(policy, dict) and "Statement" in policy
+        for statement in policy["Statement"]
+    ]
+    actions = {
+        action
+        for statement in policy_statements
+        for action in (statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]])
+    }
+    assert "bedrock:Retrieve" in actions
+    assert {"appconfig:StartConfigurationSession", "appconfig:GetLatestConfiguration"} <= actions
+    assert "bedrock:GetPrompt" in actions
+    assert {"dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem"} <= actions
+    request_intent = next(
+        intent
+        for intent in template["Resources"]["HorizonVoiceAgentBot"]["Properties"]["BotLocales"][0]["Intents"]
+        if intent["Name"] == "HorizonRequestIntent"
+    )
+    assert request_intent["FulfillmentCodeHook"] == {"Enabled": True, "IsActive": True}
+    assert any(
+        utterance["Utterance"] == "Is my broken heater covered and can someone fix it"
+        for utterance in request_intent["SampleUtterances"]
+    )
+
+
+def test_knowledge_stack_declares_s3_source_and_s3_vectors_bedrock_boundary() -> None:
+    template = yaml.load(
+        (ROOT / "infrastructure/cloudformation/stacks/03-knowledge.yaml").read_text(),
+        Loader=CloudFormationLoader,
+    )
+    resources = template["Resources"]
+    resource_types = {resource["Type"] for resource in resources.values()}
+    assert "AWS::S3::Bucket" in resource_types
+    assert "AWS::S3Vectors::VectorBucket" in resource_types
+    assert "AWS::S3Vectors::Index" in resource_types
+    assert "AWS::IAM::Role" in resource_types
+    assert "AWS::Bedrock::KnowledgeBase" in resource_types
+    assert "AWS::Bedrock::DataSource" in resource_types
+
+    vector_index = resources["HorizonKnowledgeVectorIndex"]["Properties"]
+    assert vector_index["DataType"] == "float32"
+    assert vector_index["DistanceMetric"] == "cosine"
+    assert vector_index["Dimension"] == "EmbeddingDimension"
+    assert vector_index["IndexName"] == "VectorIndexName"
+
+    knowledge_base = resources["HorizonKnowledgeBase"]["Properties"]
+    assert knowledge_base["KnowledgeBaseConfiguration"]["Type"] == "VECTOR"
+    assert knowledge_base["StorageConfiguration"]["Type"] == "S3_VECTORS"
+    s3_vectors = knowledge_base["StorageConfiguration"]["S3VectorsConfiguration"]
+    assert s3_vectors["IndexArn"] == "HorizonKnowledgeVectorIndex"
+    assert set(s3_vectors) == {"IndexArn"}
+
+    source = resources["HorizonKnowledgeDataSource"]["Properties"]
+    assert source["DataSourceConfiguration"]["Type"] == "S3"
+    assert source["DataSourceConfiguration"]["S3Configuration"]["InclusionPrefixes"] == ["knowledge/v1/"]
+    assert template["Outputs"]["KnowledgeBaseId"]["Value"] == "HorizonKnowledgeBase"
+    assert template["Outputs"]["KnowledgeDataSourceId"]["Value"] == "HorizonKnowledgeDataSource"
+
+    policy_documents = resources["HorizonKnowledgeBaseRole"]["Properties"]["Policies"]
+    statements = [
+        statement
+        for policy in policy_documents
+        for statement in policy["PolicyDocument"]["Statement"]
+    ]
+    actions = {
+        action
+        for statement in statements
+        for action in (statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]])
+    }
+    assert {"s3:ListBucket", "s3:GetObject", "bedrock:InvokeModel"} <= actions
+    assert {"s3vectors:PutVectors", "s3vectors:QueryVectors", "s3vectors:GetIndex"} <= actions
+
+
+def test_agentcore_stack_separates_read_only_knowledge_and_maintenance_harnesses() -> None:
+    template = yaml.load(
+        (ROOT / "infrastructure/cloudformation/stacks/05-agentcore.yaml").read_text(),
+        Loader=CloudFormationLoader,
+    )
+    assert template["Parameters"]["FoundationModelId"]["Default"] == "amazon.nova-lite-v1:0"
+    assert template["Parameters"]["KnowledgeBaseId"]["Default"] == ""
+    resources = template["Resources"]
+    resource_types = {resource["Type"] for resource in resources.values()}
+    assert resource_types >= {"AWS::Bedrock::Prompt", "AWS::Bedrock::PromptVersion"}
+    for prompt_name, version_name in (
+        ("HorizonMaintenanceTriagePrompt", "HorizonMaintenanceTriagePromptVersion"),
+        ("HorizonKnowledgeIntakePrompt", "HorizonKnowledgeIntakePromptVersion"),
+        ("HorizonKnowledgeSynthesisPrompt", "HorizonKnowledgeSynthesisPromptVersion"),
+        ("HorizonKnowledgeAgentPrompt", "HorizonKnowledgeAgentPromptVersion"),
+    ):
+        assert resources[prompt_name]["Properties"]["DefaultVariant"] == "Default"
+        assert resources[prompt_name]["Properties"]["Variants"][0]["TemplateType"] == "TEXT"
+        assert resources[version_name]["Properties"]["PromptArn"] == f"{prompt_name}.Arn"
+    intake_prompt = resources["HorizonKnowledgeIntakePrompt"]["Properties"]["Variants"][0]["TemplateConfiguration"]["Text"]["Text"]
+    assert "How do I keep my air conditioning in good shape?" in intake_prompt
+    assert "multipart question" in intake_prompt
+    assert "Inspect every clause" in intake_prompt
+    assert "do not by themselves authorize a Case offer" in intake_prompt
+    assert resources["HorizonAgentCoreKnowledgeHarnessRole"]["Type"] == "AWS::IAM::Role"
+    knowledge_role_actions = {
+        action
+        for statement in resources["HorizonAgentCoreKnowledgeHarnessRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
+        for action in (statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]])
+    }
+    assert "bedrock:InvokeModel" in knowledge_role_actions
+    assert "bedrock:InvokeModelWithResponseStream" in knowledge_role_actions
+    knowledge_model_resources = resources["HorizonAgentCoreKnowledgeHarnessRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"][0]["Resource"]
+    assert knowledge_model_resources == [
+        "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${FoundationModelId}",
+    ]
+    assert resources["HorizonAgentCoreKnowledgeHarness"]["Properties"]["Model"]["BedrockModelConfig"]["ModelId"] == (
+        "FoundationModelId"
+    )
+    assert {
+        "bedrock-agentcore:ListEvents",
+        "bedrock-agentcore:CreateEvent",
+        "bedrock-agentcore:RetrieveMemoryRecords",
+    } <= knowledge_role_actions
+    knowledge_harness = resources["HorizonAgentCoreKnowledgeHarness"]
+    assert knowledge_harness["Type"] == "AWS::BedrockAgentCore::Harness"
+    properties = knowledge_harness["Properties"]
+    assert "AllowedTools" not in properties
+    assert "Tools" not in properties
+    assert properties["MaxIterations"] == 1
+    assert properties["TimeoutSeconds"] == 30
+    agent_role = resources["HorizonAgentCoreKnowledgeAgentHarnessRole"]
+    assert agent_role["Type"] == "AWS::IAM::Role"
+    agent_memory = resources["HorizonAgentCoreKnowledgeAgentMemory"]
+    assert agent_memory["Properties"]["EventExpiryDuration"] == 3
+    agent_harness = resources["HorizonAgentCoreKnowledgeAgentHarness"]
+    assert agent_harness["Type"] == "AWS::BedrockAgentCore::Harness"
+    agent_properties = agent_harness["Properties"]
+    assert agent_properties["AllowedTools"] == [
+        "@horizonkb/horizonknowledgetools___search_knowledge_base"
+    ]
+    assert len(agent_properties["AllowedTools"][0]) <= 64
+    assert agent_properties["MaxIterations"] == 6
+    assert agent_properties["Model"]["BedrockModelConfig"]["Temperature"] == 0
+    assert agent_properties["Model"]["BedrockModelConfig"]["MaxTokens"] == 4096
+    assert agent_properties["Model"]["BedrockModelConfig"]["AdditionalParams"] == {
+        "additionalModelRequestFields": {"inferenceConfig": {"topK": 1}}
+    }
+    assert agent_properties["MaxTokens"] == 4096
+    assert agent_properties["Memory"]["AgentCoreMemoryConfiguration"]["Arn"] == (
+        "HorizonAgentCoreKnowledgeAgentMemory.MemoryArn"
+    )
+    agent_memory_actions = set(
+        agent_role["Properties"]["Policies"][0]["PolicyDocument"]["Statement"][2]["Action"]
+    )
+    assert {
+        "bedrock-agentcore:CreateEvent",
+        "bedrock-agentcore:DeleteEvent",
+        "bedrock-agentcore:GetEvent",
+        "bedrock-agentcore:ListEvents",
+        "bedrock-agentcore:RetrieveMemoryRecords",
+    } <= agent_memory_actions
+    knowledge_target = resources["HorizonAgentCoreKnowledgeGatewayTarget"]
+    assert knowledge_target["Type"] == "AWS::BedrockAgentCore::GatewayTarget"
+    knowledge_tool = knowledge_target["Properties"]["TargetConfiguration"]["Mcp"]["Lambda"]["ToolSchema"]["InlinePayload"][0]
+    assert knowledge_tool["Name"] == "search_knowledge_base"
+    target_policy = resources["HorizonAgentCoreTargetFunction"]["Properties"]["Policies"][1]["Statement"][0]
+    assert target_policy["Action"] == "bedrock:Retrieve"
+    gateway_role_statements = resources["HorizonAgentCoreGatewayRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
+    policy_engine_authorization = next(
+        statement
+        for statement in gateway_role_statements
+        if set(statement["Action"]) == {
+            "bedrock-agentcore:AuthorizeAction",
+            "bedrock-agentcore:PartiallyAuthorizeActions",
+        }
+    )
+    assert policy_engine_authorization["Resource"] == [
+        "HorizonAgentCorePolicyEngine.PolicyEngineArn",
+        "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:gateway/*",
+    ]
+    assert template["Outputs"]["KnowledgeHarnessArn"]["Value"] == "HorizonAgentCoreKnowledgeHarness.Arn"
+    assert template["Outputs"]["KnowledgeGatewayTargetId"]["Value"] == "HorizonAgentCoreKnowledgeGatewayTarget.TargetId"
+    assert template["Outputs"]["KnowledgeAgentHarnessArn"]["Value"] == "HorizonAgentCoreKnowledgeAgentHarness.Arn"
+    assert template["Outputs"]["MaintenanceTriagePromptArn"]["Value"] == "HorizonMaintenanceTriagePromptVersion"
+    assert template["Outputs"]["KnowledgeIntakePromptArn"]["Value"] == "HorizonKnowledgeIntakePromptVersion"
+    assert template["Outputs"]["KnowledgeSynthesisPromptArn"]["Value"] == "HorizonKnowledgeSynthesisPromptVersion"
+
+    maintenance = resources["HorizonAgentCoreHarness"]["Properties"]
+    assert maintenance["AllowedTools"] == ["@horizon-property-tools"]
+    assert maintenance["Memory"]["AgentCoreMemoryConfiguration"]["Arn"] == "HorizonAgentCoreMemory.MemoryArn"
+
+
+def test_application_stack_declares_read_only_case_media_boundary() -> None:
+    template = yaml.load(
+        (ROOT / "infrastructure/cloudformation/stacks/08-application.yaml").read_text(),
+        Loader=CloudFormationLoader,
+    )
+    function = template["Resources"]["HorizonApplicationApi"]
+    policy_documents = [item["Statement"] for item in function["Properties"]["Policies"] if isinstance(item, dict) and "Statement" in item]
+    statements = [statement for document in policy_documents for statement in document]
+    actions = set()
+    for statement in statements:
+        value = statement.get("Action", [])
+        actions.update({value} if isinstance(value, str) else {action for action in value if isinstance(action, str)})
+    assert {"cases:SearchCases", "cases:GetCase", "cases:SearchRelatedItems"} <= actions
+    assert {"connect:DescribeContact", "connect:ListContactReferences", "connect:ListAssociatedContacts"} <= actions
+    assert "s3:GetObject" in actions
+    environment = function["Properties"]["Environment"]["Variables"]
+    assert environment["HORIZON_CONNECT_INSTANCE_ID"] == "ConnectInstanceId"
+    assert "HORIZON_CASES_DOMAIN_ID" in environment
+
+
+def test_application_stack_uses_admin_provisioned_cognito_managed_login() -> None:
+    template = yaml.load(
+        (ROOT / "infrastructure/cloudformation/stacks/08-application.yaml").read_text(),
+        Loader=CloudFormationLoader,
+    )
+    user_pool = template["Resources"]["HorizonUserPool"]["Properties"]
+    assert user_pool["AdminCreateUserConfig"]["AllowAdminCreateUserOnly"] is True
+    assert user_pool["AccountRecoverySetting"]["RecoveryMechanisms"] == [{"Name": "admin_only", "Priority": 1}]
+    assert template["Resources"]["HorizonUserPoolDomain"]["Type"] == "AWS::Cognito::UserPoolDomain"
+    client = template["Resources"]["HorizonUserPoolClient"]["Properties"]
+    assert client["AllowedOAuthFlowsUserPoolClient"] is True
+    assert client["AllowedOAuthFlows"] == ["code"]
+    assert client["CallbackURLs"] == ["CognitoCallbackUrl"]
+    environment = template["Resources"]["HorizonApplicationApi"]["Properties"]["Environment"]["Variables"]
+    assert "HORIZON_COGNITO_HOSTED_UI_URL" in environment
+
+
+class _FakeConnect:
+    class exceptions:
+        class ResourceNotFoundException(Exception):
+            pass
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, str]]] = []
+
+    def associate_phone_number_contact_flow(self, **kwargs):
+        self.calls.append(("associate", kwargs))
+
+    def disassociate_phone_number_contact_flow(self, **kwargs):
+        self.calls.append(("disassociate", kwargs))
+
+class _FakeCases:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, object]]] = []
+
+    def get_template(self, **kwargs):
+        self.calls.append(("get", kwargs))
+        return {
+            "name": "Maintenance",
+            "description": "Maintenance template",
+            "layoutConfiguration": {"defaultLayout": "layout-1"},
+            "requiredFields": [{"fieldId": "field-1"}],
+            "status": "Active",
+            "rules": [],
+        }
+
+    def update_template(self, **kwargs):
+        self.calls.append(("update", kwargs))
+
+
+def test_custom_resource_actions_are_idempotent_contracts() -> None:
+    connect = _FakeConnect()
+    cases = _FakeCases()
+    phone_result = _handle(
+        {
+            "RequestType": "Create",
+            "ResourceProperties": {
+                "Action": "AssociatePhoneFlow",
+                "InstanceId": "instance-1",
+                "PhoneNumberId": "phone-1",
+                "ContactFlowId": "flow-1",
+            },
+        },
+        None,
+        connect_client=connect,
+        cases_client=cases,
+    )
+    tag_result = _handle(
+        {
+            "RequestType": "Update",
+            "ResourceProperties": {
+                "Action": "PropagateCaseTemplateTags",
+                "DomainId": "domain-1",
+                "TemplateId": "template-1",
+                "TagKey": "horizon:case-type",
+                "TagValue": "maintenance",
+            },
+        },
+        None,
+        connect_client=connect,
+        cases_client=cases,
+    )
+    assert phone_result["PhysicalResourceId"] == "phone-flow:instance-1:phone-1"
+    assert tag_result["PhysicalResourceId"] == "case-template-tags:domain-1:template-1"
+    assert connect.calls[0][0] == "associate"
+    assert cases.calls[1][0] == "update"
+    assert cases.calls[1][1]["tagPropagationConfigurations"] == [
+        {"resourceType": "Cases", "tagMap": {"horizon:case-type": "maintenance"}}
+    ]

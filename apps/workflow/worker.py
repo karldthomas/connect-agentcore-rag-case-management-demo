@@ -1,0 +1,119 @@
+"""Durable, idempotent post-interaction correlation worker."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import os
+from typing import Any
+
+from botocore.exceptions import ClientError
+
+
+def _env(name: str) -> str:
+    return os.environ.get(name, "").strip()
+
+
+def _idempotency_key(contact_id: str, case_id: str, stage: str) -> str:
+    digest = hashlib.sha256(f"{contact_id}:{case_id}:{stage}".encode("utf-8")).hexdigest()[:16]
+    return f"horizon-{digest}"
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _dynamo_resource() -> Any:
+    import boto3
+
+    return boto3.resource("dynamodb")
+
+
+def _put_once(table: Any, key_name: str, item: dict[str, Any]) -> bool:
+    """Write a correlation record once; identical retries are successful no-ops."""
+
+    try:
+        table.put_item(
+            Item=item,
+            ConditionExpression=f"attribute_not_exists({key_name})",
+        )
+        return True
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
+
+
+def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
+    del context
+    event = event if isinstance(event, dict) else {}
+    contact_id = str(event.get("contact_id") or event.get("ContactId") or "").strip()
+    case_id = str(event.get("case_id") or event.get("CaseId") or "").strip()
+    stage = str(event.get("stage") or "enrich").strip().lower()
+    if not contact_id:
+        raise ValueError("contact_id is required")
+    if stage not in {"enrich", "writeback"}:
+        raise ValueError("stage must be enrich or writeback")
+    if stage == "writeback" and not case_id:
+        raise ValueError("case_id is required for writeback")
+
+    key = _idempotency_key(contact_id, case_id, stage)
+    interaction_table_name = _env("HORIZON_INTERACTION_TABLE")
+    case_link_table_name = _env("HORIZON_CASE_LINK_TABLE")
+    if not interaction_table_name or not case_link_table_name:
+        # The local harness has no DynamoDB tables. Make the non-durable mode
+        # explicit instead of reporting that the workflow completed.
+        return {
+            "status": "dry_run",
+            "stage": stage,
+            "idempotency_key": key,
+            "contact_id": contact_id,
+            "case_id": case_id,
+            "next": "writeback" if stage == "enrich" else "complete",
+        }
+
+    resource = _dynamo_resource()
+    if stage == "enrich":
+        applied = _put_once(
+            resource.Table(interaction_table_name),
+            "ContactId",
+            {
+                "ContactId": contact_id,
+                "CaseId": case_id,
+                "Stage": stage,
+                "Status": "enriched",
+                "IdempotencyKey": key,
+                "UpdatedAt": _now(),
+            },
+        )
+        return {
+            "status": "ok",
+            "stage": stage,
+            "applied": applied,
+            "idempotency_key": key,
+            "contact_id": contact_id,
+            "case_id": case_id,
+            "next": "writeback",
+        }
+
+    applied = _put_once(
+        resource.Table(case_link_table_name),
+        "ConnectCaseId",
+        {
+            "ConnectCaseId": case_id,
+            "ContactId": contact_id,
+            "Stage": stage,
+            "Status": "linked",
+            "IdempotencyKey": key,
+            "UpdatedAt": _now(),
+        },
+    )
+    return {
+        "status": "ok",
+        "stage": stage,
+        "applied": applied,
+        "idempotency_key": key,
+        "contact_id": contact_id,
+        "case_id": case_id,
+        "next": "complete",
+    }

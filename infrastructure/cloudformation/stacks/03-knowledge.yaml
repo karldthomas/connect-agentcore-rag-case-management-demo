@@ -1,0 +1,173 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Horizon synthetic knowledge source, Bedrock Knowledge Base, and S3 Vectors index.
+
+Parameters:
+  EnvironmentName: {Type: String}
+  DeploymentContractVersion: {Type: String}
+  ReleaseId: {Type: String, Default: local}
+  ConnectInstanceId: {Type: String, Default: ''}
+  ConnectPhoneNumberId: {Type: String, Default: ''}
+  ConnectPhoneNumber: {Type: String, Default: ''}
+  EmbeddingModelId:
+    Type: String
+    Default: amazon.titan-embed-text-v2:0
+    Description: Bedrock embedding model used by the managed Knowledge Base ingestion job.
+  EmbeddingDimension:
+    Type: Number
+    Default: 1024
+    MinValue: 1
+    MaxValue: 4096
+    Description: Vector dimension required by the selected embedding model.
+  VectorIndexName:
+    Type: String
+    Default: horizon-knowledge
+    AllowedPattern: '^[a-z0-9.-]{3,63}$'
+    Description: Stable S3 Vectors index name within the generated vector bucket.
+
+Resources:
+  HorizonKnowledgeBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      Tags:
+        - Key: Project
+          Value: horizon-residential
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  HorizonKnowledgeVectorBucket:
+    Type: AWS::S3Vectors::VectorBucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Tags:
+        - Key: Project
+          Value: horizon-residential
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  HorizonKnowledgeVectorIndex:
+    Type: AWS::S3Vectors::Index
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      DataType: float32
+      Dimension: !Ref EmbeddingDimension
+      DistanceMetric: cosine
+      IndexName: !Ref VectorIndexName
+      VectorBucketArn: !GetAtt HorizonKnowledgeVectorBucket.VectorBucketArn
+      Tags:
+        - Key: Project
+          Value: horizon-residential
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  HorizonKnowledgeBaseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub horizon-${EnvironmentName}-bedrock-kb
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: bedrock.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: HorizonKnowledgeBaseAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ListSyntheticKnowledgeSource
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt HorizonKnowledgeBucket.Arn
+                Condition:
+                  StringLike:
+                    s3:prefix:
+                      - knowledge/v1
+                      - knowledge/v1/*
+              - Sid: ReadSyntheticKnowledgeSource
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub ${HorizonKnowledgeBucket.Arn}/knowledge/v1/*
+              - Sid: InvokeEmbeddingModel
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                Resource: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${EmbeddingModelId}
+              - Sid: ReadWriteKnowledgeVectors
+                Effect: Allow
+                Action:
+                  - s3vectors:PutVectors
+                  - s3vectors:GetVectors
+                  - s3vectors:DeleteVectors
+                  - s3vectors:QueryVectors
+                  - s3vectors:GetIndex
+                Resource: !Ref HorizonKnowledgeVectorIndex
+      Tags:
+        - Key: Project
+          Value: horizon-residential
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  HorizonKnowledgeBase:
+    Type: AWS::Bedrock::KnowledgeBase
+    DependsOn: HorizonKnowledgeBaseRole
+    Properties:
+      Name: !Sub horizon-${EnvironmentName}-knowledge
+      Description: Read-only synthetic resident guidance for Horizon Residential.
+      RoleArn: !GetAtt HorizonKnowledgeBaseRole.Arn
+      KnowledgeBaseConfiguration:
+        Type: VECTOR
+        VectorKnowledgeBaseConfiguration:
+          EmbeddingModelArn: !Sub arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${EmbeddingModelId}
+      StorageConfiguration:
+        Type: S3_VECTORS
+        S3VectorsConfiguration:
+          IndexArn: !Ref HorizonKnowledgeVectorIndex
+      Tags:
+        Project: horizon-residential
+        Environment: !Ref EnvironmentName
+
+  HorizonKnowledgeDataSource:
+    Type: AWS::Bedrock::DataSource
+    Properties:
+      KnowledgeBaseId: !Ref HorizonKnowledgeBase
+      Name: !Sub horizon-${EnvironmentName}-knowledge-source
+      Description: Versioned synthetic resident guidance under knowledge/v1/.
+      DataSourceConfiguration:
+        Type: S3
+        S3Configuration:
+          BucketArn: !GetAtt HorizonKnowledgeBucket.Arn
+          InclusionPrefixes:
+            - knowledge/v1/
+
+Outputs:
+  EnvironmentName: {Value: !Ref EnvironmentName}
+  DeploymentContractVersion: {Value: !Ref DeploymentContractVersion}
+  ReleaseId: {Value: !Ref ReleaseId}
+  ConnectInstanceId: {Value: !Ref ConnectInstanceId}
+  ConnectPhoneNumberId: {Value: !Ref ConnectPhoneNumberId}
+  ConnectPhoneNumber: {Value: !Ref ConnectPhoneNumber}
+  KnowledgeBucketName: {Value: !Ref HorizonKnowledgeBucket}
+  KnowledgeBucketArn: {Value: !GetAtt HorizonKnowledgeBucket.Arn}
+  KnowledgeBaseId: {Value: !Ref HorizonKnowledgeBase}
+  KnowledgeBaseArn: {Value: !GetAtt HorizonKnowledgeBase.KnowledgeBaseArn}
+  KnowledgeDataSourceId: {Value: !Ref HorizonKnowledgeDataSource}
+  KnowledgeBaseRoleArn: {Value: !GetAtt HorizonKnowledgeBaseRole.Arn}
+  KnowledgeVectorBucketArn: {Value: !GetAtt HorizonKnowledgeVectorBucket.VectorBucketArn}
+  KnowledgeVectorIndexArn: {Value: !Ref HorizonKnowledgeVectorIndex}
+  KnowledgeVectorIndexName: {Value: !Ref VectorIndexName}

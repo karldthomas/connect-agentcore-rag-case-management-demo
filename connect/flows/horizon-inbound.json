@@ -1,0 +1,209 @@
+{
+  "Version": "2019-10-30",
+  "StartAction": "horizon-returning-caller-check",
+  "Metadata": {
+    "entryPoint": "Horizon Residential inbound voice AI case intake",
+    "managedBy": "cloudformation"
+  },
+  "Actions": [
+    {
+      "Identifier": "horizon-returning-caller-check",
+      "Type": "InvokeLambdaFunction",
+      "Parameters": {
+        "LambdaFunctionARN": "VOICE_AGENT_LAMBDA_ARN",
+        "InvocationTimeLimitSeconds": "8",
+        "InvocationType": "SYNCHRONOUS",
+        "ResponseValidation": {"ResponseType": "STRING_MAP"}
+      },
+      "Transitions": {
+        "NextAction": "horizon-check-returning-caller",
+        "Errors": [{"NextAction": "horizon-greeting", "ErrorType": "NoMatchingError"}],
+        "Conditions": []
+      }
+    },
+    {
+      "Identifier": "horizon-check-returning-caller",
+      "Type": "Compare",
+      "Parameters": {
+        "ComparisonValue": "$.External.hasScheduledService"
+      },
+      "Transitions": {
+        "NextAction": "horizon-greeting",
+        "Conditions": [
+          {
+            "NextAction": "horizon-returning-caller-message",
+            "Condition": {"Operator": "Equals", "Operands": ["true"]}
+          }
+        ],
+        "Errors": [{"NextAction": "horizon-greeting", "ErrorType": "NoMatchingCondition"}]
+      }
+    },
+    {
+      "Identifier": "horizon-returning-caller-message",
+      "Type": "MessageParticipant",
+      "Parameters": {
+        "Text": "$.External.scheduledMessage"
+      },
+      "Transitions": {
+        "NextAction": "horizon-lex-agent",
+        "Errors": [{"NextAction": "horizon-greeting", "ErrorType": "NoMatchingError"}],
+        "Conditions": []
+      }
+    },
+    {
+      "Identifier": "horizon-greeting",
+      "Type": "MessageParticipant",
+      "Parameters": {
+        "Text": "Thank you for calling Horizon Residential. I can help with a home warranty repair."
+      },
+      "Transitions": {
+        "NextAction": "horizon-lex-agent",
+        "Errors": [{"NextAction": "horizon-disconnect", "ErrorType": "NoMatchingError"}],
+        "Conditions": []
+      }
+    },
+    {
+      "Identifier": "horizon-lex-agent",
+      "Type": "ConnectParticipantWithLexBot",
+      "Parameters": {
+        "Text": "Tell me what home repair or household equipment problem you are calling about.",
+        "LexV2Bot": {"AliasArn": "LEX_V2_ALIAS_ARN"},
+        "LexSessionAttributes": {
+          "phoneNumber": "$.CustomerEndpoint.Address",
+          "contactId": "$.ContactId",
+          "returningCallerPrompted": "$.External.returningCallerPrompted",
+          "hasScheduledService": "$.External.hasScheduledService",
+          "scheduledFor": "$.External.scheduledFor"
+        },
+        "LexTimeoutSeconds": {"Text": "240"}
+      },
+      "Transitions": {
+        "NextAction": "horizon-voice-check-success",
+        "Errors": [
+          {"NextAction": "horizon-voice-fallback", "ErrorType": "InputTimeLimitExceeded"},
+          {"NextAction": "horizon-voice-check-success", "ErrorType": "NoMatchingError"},
+          {"NextAction": "horizon-voice-check-success", "ErrorType": "NoMatchingCondition"}
+        ],
+        "Conditions": []
+      }
+    },
+    {
+      "Identifier": "horizon-voice-check-success",
+      "Type": "Compare",
+      "Parameters": {
+        "ComparisonValue": "$.Lex.DialogState"
+      },
+      "Transitions": {
+        "NextAction": "horizon-voice-check-escalation",
+        "Conditions": [
+          {
+            "NextAction": "horizon-case-confirmation",
+            "Condition": {"Operator": "Equals", "Operands": ["Fulfilled"]}
+          },
+          {
+            "NextAction": "horizon-csr-message",
+            "Condition": {"Operator": "Equals", "Operands": ["Failed"]}
+          }
+        ],
+        "Errors": [
+          {"NextAction": "horizon-csr-message", "ErrorType": "NoMatchingCondition"}
+        ]
+      }
+    },
+    {
+      "Identifier": "horizon-voice-check-escalation",
+      "Type": "Compare",
+      "Parameters": {
+        "ComparisonValue": "$.Lex.SessionAttributes.escalateToCsr"
+      },
+      "Transitions": {
+        "NextAction": "horizon-case-confirmation",
+        "Conditions": [
+          {
+            "NextAction": "horizon-csr-message",
+            "Condition": {"Operator": "Equals", "Operands": ["true"]}
+          }
+        ],
+        "Errors": [{"NextAction": "horizon-case-confirmation", "ErrorType": "NoMatchingCondition"}]
+      }
+    },
+    {
+      "Identifier": "horizon-csr-message",
+      "Type": "MessageParticipant",
+      "Parameters": {
+        "Text": "I’ll connect you with a customer service representative now."
+      },
+      "Transitions": {
+        "NextAction": "horizon-set-csr-queue",
+        "Errors": [{"NextAction": "horizon-csr-unavailable", "ErrorType": "NoMatchingError"}],
+        "Conditions": []
+      }
+    },
+    {
+      "Identifier": "horizon-set-csr-queue",
+      "Type": "UpdateContactTargetQueue",
+      "Parameters": {
+        "QueueId": "CSR_QUEUE_ARN"
+      },
+      "Transitions": {
+        "NextAction": "horizon-transfer-csr",
+        "Errors": [{"NextAction": "horizon-csr-unavailable", "ErrorType": "NoMatchingError"}],
+        "Conditions": []
+      }
+    },
+    {
+      "Identifier": "horizon-transfer-csr",
+      "Type": "TransferContactToQueue",
+      "Parameters": null,
+      "Transitions": {
+        "NextAction": "horizon-disconnect",
+        "Errors": [
+          {"NextAction": "horizon-csr-unavailable", "ErrorType": "QueueAtCapacity"},
+          {"NextAction": "horizon-csr-unavailable", "ErrorType": "NoMatchingError"}
+        ]
+      }
+    },
+    {
+      "Identifier": "horizon-csr-unavailable",
+      "Type": "MessageParticipant",
+      "Parameters": {
+        "Text": "I’m unable to connect you to a customer service representative right now. Please call back and we’ll help with your home repair."
+      },
+      "Transitions": {
+        "NextAction": "horizon-disconnect",
+        "Errors": [{"NextAction": "horizon-disconnect", "ErrorType": "NoMatchingError"}],
+        "Conditions": []
+      }
+    },
+    {
+      "Identifier": "horizon-case-confirmation",
+      "Type": "MessageParticipant",
+      "Parameters": {
+        "Text": "Your request is recorded. We will follow up soon. Thank you for calling Horizon Residential."
+      },
+      "Transitions": {
+        "NextAction": "horizon-disconnect",
+        "Errors": [{"NextAction": "horizon-disconnect", "ErrorType": "NoMatchingError"}],
+        "Conditions": []
+      }
+    },
+    {
+      "Identifier": "horizon-voice-fallback",
+      "Type": "MessageParticipant",
+      "Parameters": {
+        "Text": "I’m sorry, I could not finish opening the maintenance case. Please call back or use the resident support console."
+      },
+      "Transitions": {
+        "NextAction": "horizon-disconnect",
+        "Errors": [{"NextAction": "horizon-disconnect", "ErrorType": "NoMatchingError"}],
+        "Conditions": []
+      }
+    },
+    {
+      "Identifier": "horizon-disconnect",
+      "Type": "DisconnectParticipant",
+      "Parameters": {},
+      "Transitions": {}
+    }
+  ]
+}

@@ -1,0 +1,72 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Horizon operational log groups and dashboard.
+
+Parameters:
+  EnvironmentName: {Type: String}
+  DeploymentContractVersion: {Type: String}
+  ReleaseId: {Type: String, Default: local}
+  ConnectInstanceId: {Type: String, Default: ''}
+  ConnectPhoneNumberId: {Type: String, Default: ''}
+  ConnectPhoneNumber: {Type: String, Default: ''}
+
+Resources:
+  HorizonApplicationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/horizon/${EnvironmentName}/application
+      RetentionInDays: 14
+
+  HorizonPropertyApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/horizon-${EnvironmentName}-property-api
+      RetentionInDays: 14
+
+  HorizonWorkflowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/horizon-${EnvironmentName}-workflow-worker
+      RetentionInDays: 14
+
+  HorizonOperationsDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub horizon-${EnvironmentName}-operations
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "text",
+              "x": 0,
+              "y": 0,
+              "width": 24,
+              "height": 3,
+              "properties": {
+                "markdown": "# Horizon Residential operations\nEnvironment: ${EnvironmentName}\nRelease: ${ReleaseId}\nSynthetic reference implementation"
+              }
+            },
+            {
+              "type": "log",
+              "x": 0,
+              "y": 3,
+              "width": 24,
+              "height": 8,
+              "properties": {
+                "query": "SOURCE '/aws/lambda/horizon-${EnvironmentName}-application-api' | fields @timestamp, @message | sort @timestamp desc | limit 50",
+                "region": "${AWS::Region}",
+                "title": "Application API events",
+                "view": "table"
+              }
+            }
+          ]
+        }
+
+Outputs:
+  EnvironmentName: {Value: !Ref EnvironmentName}
+  DeploymentContractVersion: {Value: !Ref DeploymentContractVersion}
+  ReleaseId: {Value: !Ref ReleaseId}
+  ConnectInstanceId: {Value: !Ref ConnectInstanceId}
+  ConnectPhoneNumberId: {Value: !Ref ConnectPhoneNumberId}
+  ConnectPhoneNumber: {Value: !Ref ConnectPhoneNumber}
+  OperationsDashboardName: {Value: !Ref HorizonOperationsDashboard}
+  ApplicationLogGroupName: {Value: !Ref HorizonApplicationLogGroup}

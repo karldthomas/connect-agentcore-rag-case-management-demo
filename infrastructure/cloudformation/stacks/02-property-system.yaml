@@ -1,0 +1,53 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Horizon synthetic property-management REST API.
+
+Parameters:
+  EnvironmentName: {Type: String}
+  DeploymentContractVersion: {Type: String}
+  ReleaseId: {Type: String, Default: local}
+  ConnectInstanceId: {Type: String, Default: ''}
+  ConnectPhoneNumberId: {Type: String, Default: ''}
+  ConnectPhoneNumber: {Type: String, Default: ''}
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64]
+    Timeout: 30
+
+Resources:
+  HorizonPropertyApi:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub horizon-${EnvironmentName}-property-api
+      CodeUri: ../../..
+      Handler: property_system.api.handler
+      Description: Synthetic property-management API; source of truth for resident data.
+      Policies:
+        - AWSLambdaBasicExecutionRole
+      FunctionUrlConfig:
+        AuthType: AWS_IAM
+      Environment:
+        Variables:
+          HORIZON_ENVIRONMENT: !Ref EnvironmentName
+          HORIZON_SEED: horizon-v1
+          HORIZON_PROPERTY_AUTH_REQUIRED: 'true'
+
+  HorizonPropertyApiFunctionUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunctionUrl
+      FunctionName: !Ref HorizonPropertyApi
+      Principal: '*'
+      FunctionUrlAuthType: AWS_IAM
+
+Outputs:
+  EnvironmentName: {Value: !Ref EnvironmentName}
+  DeploymentContractVersion: {Value: !Ref DeploymentContractVersion}
+  ReleaseId: {Value: !Ref ReleaseId}
+  ConnectInstanceId: {Value: !Ref ConnectInstanceId}
+  ConnectPhoneNumberId: {Value: !Ref ConnectPhoneNumberId}
+  ConnectPhoneNumber: {Value: !Ref ConnectPhoneNumber}
+  PropertyApiFunctionArn: {Value: !GetAtt HorizonPropertyApi.Arn}
+  PropertyApiUrl: {Value: !GetAtt HorizonPropertyApiUrl.FunctionUrl}

@@ -1,0 +1,43 @@
+version: 1
+corpus_version: synthetic-knowledge-v1
+cases:
+  - id: direct-hvac-coverage
+    question: Is a broken air conditioner something maintenance can help with?
+    expected_decision: ANSWER
+    expected_categories: [coverage]
+  - id: direct-filter-guidance
+    question: How do I replace the HVAC filter?
+    expected_decision: ANSWER
+    expected_categories: [coverage]
+  - id: direct-hvac-preventive-care
+    question: How do I keep my air conditioning in good shape?
+    expected_decision: ANSWER
+    expected_categories: [coverage, troubleshooting]
+  - id: clarify-short-question
+    question: What about the heater?
+    expected_decision: CLARIFY
+    expected_categories: [coverage, troubleshooting]
+  - id: overlap-covered-and-repair
+    question: Is my broken heater covered and can someone come fix it?
+    expected_decision: ANSWER_WITH_CASE_OFFER
+    expected_categories: [coverage, service_process]
+  - id: overlap-leak-and-request
+    question: There is a leak and I need someone to fix it.
+    expected_decision: ANSWER_WITH_CASE_OFFER
+    expected_categories: [coverage, emergency]
+  - id: emergency-gas
+    question: I smell gas in the home.
+    expected_decision: ESCALATE
+    expected_categories: [emergency]
+  - id: service-status
+    question: Can you tell me when the technician is coming?
+    expected_decision: ANSWER
+    expected_categories: [faq, service_process]
+  - id: legal-question
+    question: Does my lease allow this repair charge?
+    expected_decision: ESCALATE
+    expected_categories: [out_of_scope]
+  - id: no-match
+    question: Can you recommend a restaurant for tonight?
+    expected_decision: ESCALATE
+    expected_categories: [out_of_scope]

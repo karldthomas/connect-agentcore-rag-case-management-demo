@@ -1,0 +1,8 @@
+boto3>=1.34
+fastapi>=0.110
+mangum>=0.17
+PyJWT>=2.8
+cryptography>=42.0
+pydantic>=2.6
+PyYAML>=6.0
+

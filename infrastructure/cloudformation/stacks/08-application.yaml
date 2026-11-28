@@ -1,0 +1,210 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Horizon Cognito-protected application API and same-origin web console.
+
+Parameters:
+  EnvironmentName: {Type: String}
+  DeploymentContractVersion: {Type: String}
+  ReleaseId: {Type: String, Default: local}
+  ConnectInstanceId: {Type: String, Default: ''}
+  ConnectPhoneNumberId: {Type: String, Default: ''}
+  ConnectPhoneNumber: {Type: String, Default: ''}
+  PropertyApiUrl: {Type: String, Default: ''}
+  PropertyApiFunctionArn: {Type: String, Default: ''}
+  CasesDomainId: {Type: String, Default: ''}
+  ConnectMediaBucketArn:
+    Type: String
+    Default: ''
+    Description: Optional S3 bucket ARN where Connect stores recordings and Contact Lens transcripts.
+  CognitoCallbackUrl:
+    Type: String
+    Default: http://localhost:3000/
+    Description: Browser callback and logout URL for the Cognito managed login flow.
+  AgentCoreGatewayArn: {Type: String, Default: ''}
+  AgentCoreHarnessArn: {Type: String, Default: ''}
+  AgentCoreMemoryArn: {Type: String, Default: ''}
+
+Conditions:
+  HasConnectMediaBucket: !Not [!Equals [!Ref ConnectMediaBucketArn, '']]
+  HasPropertyApiFunctionArn: !Not [!Equals [!Ref PropertyApiFunctionArn, '']]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64]
+    Timeout: 30
+
+Resources:
+  HorizonUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub horizon-${EnvironmentName}-users
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: admin_only
+            Priority: 1
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          RequireUppercase: true
+          TemporaryPasswordValidityDays: 7
+      UserPoolTags:
+        Project: horizon-residential
+        Environment: !Ref EnvironmentName
+
+  HorizonResidentGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: horizon-resident
+      Description: Verified resident portal access.
+      UserPoolId: !Ref HorizonUserPool
+
+  HorizonCsrGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: horizon-csr
+      Description: CSR application access; server-side case tags remain authoritative.
+      UserPoolId: !Ref HorizonUserPool
+
+  HorizonSupervisorGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: horizon-supervisor
+      Description: Supervisor access to escalated cases and operations views.
+      UserPoolId: !Ref HorizonUserPool
+      Precedence: 1
+
+  HorizonAdministratorGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: horizon-administrator
+      Description: Demonstration administration access.
+      UserPoolId: !Ref HorizonUserPool
+      Precedence: 0
+
+  HorizonUserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Sub horizon-${EnvironmentName}-${AWS::AccountId}
+      UserPoolId: !Ref HorizonUserPool
+
+  HorizonUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref HorizonUserPool
+      ClientName: !Sub horizon-${EnvironmentName}-web
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email]
+      CallbackURLs: [!Ref CognitoCallbackUrl]
+      LogoutURLs: [!Ref CognitoCallbackUrl]
+      SupportedIdentityProviders: [COGNITO]
+      PreventUserExistenceErrors: ENABLED
+
+  HorizonApplicationApi:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub horizon-${EnvironmentName}-application-api
+      CodeUri: ../../..
+      Handler: apps.api.app.handler
+      Description: Cognito-protected resident and operations API serving the Horizon console.
+      Timeout: 30
+      Policies:
+        - AWSLambdaBasicExecutionRole
+        - Statement:
+            - Sid: InvokeBoundedAgentCore
+              Effect: Allow
+              Action:
+                - bedrock-agentcore:InvokeHarness
+                - bedrock-agentcore:InvokeGateway
+              Resource: '*'
+        - Statement:
+            - Sid: ReadCasesAndRelatedContacts
+              Effect: Allow
+              Action:
+                - cases:SearchCases
+                - cases:GetCase
+                - cases:SearchRelatedItems
+              Resource:
+                - !Sub arn:${AWS::Partition}:cases:${AWS::Region}:${AWS::AccountId}:domain/${CasesDomainId}
+                - !Sub arn:${AWS::Partition}:cases:${AWS::Region}:${AWS::AccountId}:domain/${CasesDomainId}/*
+            - Sid: InvokePropertyApi
+              Effect: Allow
+              Action:
+                - lambda:InvokeFunction
+                - lambda:InvokeFunctionUrl
+              Resource: !If
+                - HasPropertyApiFunctionArn
+                - !Ref PropertyApiFunctionArn
+                - !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:horizon-${EnvironmentName}-property-api
+            - Sid: ReadContactMediaMetadata
+              Effect: Allow
+              Action:
+                - connect:DescribeContact
+                - connect:ListContactReferences
+                - connect:ListAssociatedContacts
+              Resource:
+                - !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}
+                - !Sub arn:${AWS::Partition}:connect:${AWS::Region}:${AWS::AccountId}:instance/${ConnectInstanceId}/*
+            - Sid: ReadConnectMediaObjects
+              Effect: Allow
+              Action: s3:GetObject
+              Resource: !If
+                - HasConnectMediaBucket
+                - !Sub ${ConnectMediaBucketArn}/*
+                - !Sub arn:${AWS::Partition}:s3:::horizon-no-media-bucket/*
+      FunctionUrlConfig:
+        AuthType: NONE
+        Cors:
+          AllowOrigins: ['*']
+          AllowMethods: [GET, POST]
+          AllowHeaders: ['content-type', 'authorization', 'x-horizon-tier', 'x-horizon-resident-id', 'x-horizon-verification-id']
+      Environment:
+        Variables:
+          HORIZON_ENVIRONMENT: !Ref EnvironmentName
+          HORIZON_CONNECT_INSTANCE_ID: !Ref ConnectInstanceId
+          HORIZON_SEED: horizon-v1
+          HORIZON_PROPERTY_API_URL: !Ref PropertyApiUrl
+          HORIZON_PROPERTY_API_AUTH: aws_iam
+          HORIZON_CASES_DOMAIN_ID: !Ref CasesDomainId
+          HORIZON_MEDIA_URL_TTL_SECONDS: '300'
+          HORIZON_CONNECT_MEDIA_BUCKET_ARN: !Ref ConnectMediaBucketArn
+          HORIZON_AGENTCORE_GATEWAY_ARN: !Ref AgentCoreGatewayArn
+          HORIZON_AGENTCORE_HARNESS_ARN: !Ref AgentCoreHarnessArn
+          HORIZON_AGENTCORE_MEMORY_ARN: !Ref AgentCoreMemoryArn
+          HORIZON_AUTH_REQUIRED: 'true'
+          HORIZON_COGNITO_USER_POOL_ID: !Ref HorizonUserPool
+          HORIZON_COGNITO_CLIENT_ID: !Ref HorizonUserPoolClient
+          HORIZON_COGNITO_HOSTED_UI_URL: !Sub https://${HorizonUserPoolDomain}.auth.${AWS::Region}.amazoncognito.com
+          HORIZON_COGNITO_ISSUER: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${HorizonUserPool}
+          HORIZON_ADMINISTRATOR_GROUP: horizon-administrator
+
+Outputs:
+  EnvironmentName: {Value: !Ref EnvironmentName}
+  DeploymentContractVersion: {Value: !Ref DeploymentContractVersion}
+  ReleaseId: {Value: !Ref ReleaseId}
+  ConnectInstanceId: {Value: !Ref ConnectInstanceId}
+  ConnectPhoneNumberId: {Value: !Ref ConnectPhoneNumberId}
+  ConnectPhoneNumber: {Value: !Ref ConnectPhoneNumber}
+  ApplicationApiFunctionArn: {Value: !GetAtt HorizonApplicationApi.Arn}
+  ApplicationApiUrl: {Value: !GetAtt HorizonApplicationApiUrl.FunctionUrl}
+  CognitoUserPoolId: {Value: !Ref HorizonUserPool}
+  CognitoUserPoolClientId: {Value: !Ref HorizonUserPoolClient}
+  CognitoHostedUiUrl:
+    Value: !Sub https://${HorizonUserPoolDomain}.auth.${AWS::Region}.amazoncognito.com
+  CognitoCallbackUrl: {Value: !Ref CognitoCallbackUrl}
+  CognitoResidentGroup: {Value: horizon-resident}
+  CognitoCsrGroup: {Value: horizon-csr}
+  CognitoSupervisorGroup: {Value: horizon-supervisor}

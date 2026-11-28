@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#0b1118" />
+    <title>Horizon · Case media explorer</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Horizon Case Media Explorer">
+        <span class="brand-mark">H</span>
+        <span><strong>Horizon</strong><small>CASE MEDIA EXPLORER</small></span>
+      </a>
+      <div class="topbar-meta">
+        <span class="readonly"><i></i> READ ONLY</span>
+        <span class="synthetic">CONNECT CASES</span>
+      </div>
+    </header>
+
+    <main class="shell">
+      <section class="page-heading">
+        <div>
+          <p class="eyebrow">POC / CASE EVIDENCE</p>
+          <h1>Cases, conversations,<br /><em>evidence.</em></h1>
+          <p class="hero-copy">Open a Case to inspect the Connect contacts attached to it, their transcripts, and any available voice recordings.</p>
+        </div>
+        <div class="heading-actions">
+          <span class="source-pill">Amazon Connect is authoritative</span>
+          <button class="button primary" id="refresh-cases" type="button">Refresh cases <span>↻</span></button>
+        </div>
+      </section>
+
+      <div id="notice" class="notice" role="status" aria-live="polite"></div>
+
+      <section class="access-strip card">
+        <div>
+          <p class="eyebrow">DEPLOYED ACCESS</p>
+          <strong id="auth-status">Checking Cognito sign-in…</strong>
+          <span>Invited Cognito users can inspect this Case evidence POC. User creation and password recovery are administrator-managed.</span>
+        </div>
+        <div class="auth-actions">
+          <button class="button primary" id="sign-in" type="button" hidden>Sign in with Cognito</button>
+          <button class="button quiet" id="sign-out" type="button" hidden>Sign out</button>
+        </div>
+      </section>
+
+      <section class="explorer-grid" aria-label="Case explorer">
+        <aside class="card case-list-panel">
+          <div class="card-head">
+            <div><p class="eyebrow">CONNECT CASES</p><h2>Case list</h2></div>
+            <span class="count-badge" id="case-count">0</span>
+          </div>
+          <label class="search-label" for="case-search">Filter cases</label>
+          <input class="search-input" id="case-search" type="search" placeholder="Case ID or tag" />
+          <div id="cases-list" class="cases-list" aria-live="polite">
+            <div class="empty-list">Loading Cases…</div>
+          </div>
+        </aside>
+
+        <section class="card case-detail-panel" aria-live="polite">
+          <div id="case-empty" class="empty-detail">
+            <div class="empty-icon">◌</div>
+            <p class="eyebrow">NO CASE SELECTED</p>
+            <h2>Select a Case</h2>
+            <p>Related contact transcripts and recordings will appear here.</p>
+          </div>
+          <div id="case-detail" hidden></div>
+        </section>
+      </section>
+    </main>
+
+    <footer><span>Horizon Residential reference implementation</span><span>Cases · Contacts · Transcripts · Recordings</span><span>synthetic data only</span></footer>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
