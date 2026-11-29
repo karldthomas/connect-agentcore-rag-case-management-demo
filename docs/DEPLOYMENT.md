@@ -6,11 +6,63 @@ Connect/media inputs explicitly. The property API is deployed with an
 AWS_IAM-protected Function URL; the application and voice Lambdas sign their
 server-to-server requests.
 
-Run the local contract checks and a plan first:
+## Repository structure
+
+| Directory | Contents |
+| --- | --- |
+| `agentcore/` | AgentCore configuration, tool definitions, and knowledge retrieval adapter. |
+| `connect/flows/` | Amazon Connect contact flow assets. |
+| `integrations/` | Connect, Cases, authorization, and application adapters. |
+| `infrastructure/cloudformation/` | CloudFormation deployment stacks. |
+| `apps/api/` | Application API. |
+| `apps/web/` | Case Explorer web application. |
+| `tests/` | Unit tests and deployment-contract tests. |
+
+## Local development and testing
+
+Use Python 3.12 or newer.
+
+The local checks do not require AWS credentials.
+
+### Python tests
+
+```bash
+python3 -m pytest -q
+```
+
+### Web application tests and build
+
+```bash
+cd apps/web
+npm test
+npm run build
+```
+
+### Python linting
+
+```bash
+python3 -m ruff check .
+```
+
+### Repository checks
+
+```bash
+git diff --check
+```
+
+### Infrastructure validation
+
+Validate modified SAM templates before deployment:
+
+```bash
+sam validate --template-file <template>
+```
+
+Local tests validate application behavior and deployment contracts. Testing the live integration requires deployed AWS resources and an operational Amazon Connect instance.
+
+After the local checks pass, create a deployment plan:
 
 ~~~
-python3 -m pytest -q
-(cd apps/web && npm test && npm run build)
 ./deploy-all.sh --plan \
   --environment dev \
   --release-id YYYYMMDD-horizon \
@@ -55,6 +107,20 @@ Nova Sonic. These files are the source of truth for the deployed integration:
 | Connect AI and MCP integration | [`infrastructure/cloudformation/stacks/05-connect-ai.yaml`](../infrastructure/cloudformation/stacks/05-connect-ai.yaml) | Registers the Gateway MCP application and grants the orchestration agent access to `search_knowledge_base`. |
 | Contact flow and speech configuration | [`infrastructure/cloudformation/stacks/06-connect-config.yaml`](../infrastructure/cloudformation/stacks/06-connect-config.yaml), [`connect/flows/horizon-inbound.json`](../connect/flows/horizon-inbound.json) | Configures `AMAZON.QInConnectIntent`, Nova Sonic `UnifiedSpeechSettings`, Return-to-Control routing, and Connect Cases. |
 | Case fulfillment | [`integrations/voice_agent.py`](../integrations/voice_agent.py) | Validates the trusted Connect action, resolves resident context, and creates or updates the owning Connect Case. |
+
+### IAM permissions
+
+IAM controls the AWS service calls required to execute a tool.
+
+For the knowledge retrieval operation, the relevant permissions include:
+
+- Permission for AgentCore Gateway to invoke the registered Lambda function.
+- Permission for the Lambda execution role to call `bedrock:Retrieve`.
+- Access to the Knowledge Base associated with the retrieval operation.
+
+These permissions are independent of the Gateway's JWT authorizer and Cedar policies.
+
+A request can pass Gateway authentication and policy evaluation but still fail if the Lambda execution role lacks permission to access the downstream AWS resource.
 
 The deployed Connect Customer agent has three Return-to-Control actions:
 

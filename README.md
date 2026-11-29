@@ -12,7 +12,7 @@ The tutorial covers:
 - Authentication and authorization using JWT, Cedar policies, and IAM.
 - Retrieving information from Amazon Bedrock Knowledge Bases during a live call.
 - Creating maintenance cases through Connect return-to-control actions.
-- Deploying, testing, and extending the integration.
+- Deploying and testing the integration.
 
 All residents, properties, leases, cases, work orders, and knowledge documents are synthetic demonstration data.
 
@@ -245,7 +245,6 @@ The Connect-to-AgentCore integration involves several independent permission che
 | Connect AI agent security profile | Determines which MCP integrations the AI agent may access. |
 | Gateway JWT authorizer | Validates the identity presented by the Connect integration. |
 | AgentCore Policy Engine | Determines whether the requested tool invocation is permitted. |
-| IAM | Authorizes calls between Gateway, Lambda, and downstream AWS services. |
 | Application authorization | Determines whether a request may access or modify specific business records. |
 
 ### JWT authentication
@@ -292,20 +291,6 @@ A contact center assistant might require permission to search property managemen
 Defining those permissions through Gateway policy prevents the conversational instructions from becoming the sole mechanism controlling tool access.
 
 The deployed Cedar policies are maintained with the AgentCore infrastructure in this repository.
-
-### IAM permissions
-
-IAM controls the AWS service calls required to execute a tool.
-
-For the knowledge retrieval operation, the relevant permissions include:
-
-- Permission for AgentCore Gateway to invoke the registered Lambda function.
-- Permission for the Lambda execution role to call `bedrock:Retrieve`.
-- Access to the Knowledge Base associated with the retrieval operation.
-
-These permissions are independent of the Gateway's JWT authorizer and Cedar policies.
-
-A request can pass Gateway authentication and policy evaluation but still fail if the Lambda execution role lacks permission to access the downstream AWS resource.
 
 ### Application authorization
 
@@ -498,99 +483,13 @@ The reference implementation provides escalation paths for circumstances requiri
 
 The AI agent's instructions determine when it should request escalation. The Connect contact flow performs the transfer.
 
-## 10. Extending the integration
-
-The AgentCore integration can support additional property management operations by registering new Gateway targets and MCP tools.
-
-Potential extensions include:
-
-| Tool | Backend service | Operation |
-| --- | --- | --- |
-| Resident lookup | Property management API | Retrieve authorized resident information. |
-| Lease lookup | Lease management system | Retrieve lease terms and renewal dates. |
-| Work-order status | Maintenance management API | Retrieve the status of an existing work order. |
-| Appointment availability | Scheduling service | Retrieve available maintenance appointment times. |
-| Property information | Property management database | Retrieve amenities, office hours, and property details. |
-| Payment history | Billing system | Retrieve authorized account transaction information. |
-
-These are examples of potential extensions, not a list of tools currently deployed by Horizon Residential.
-
-Adding a tool requires:
-
-1. Implementing the backend operation.
-2. Defining its MCP name, description, and input schema.
-3. Registering the Gateway target.
-4. Configuring IAM permissions for the backend operation.
-5. Updating the applicable Cedar policies.
-6. Making the tool available to the Connect AI agent.
-7. Updating the conversation instructions where necessary.
-8. Testing successful requests, invalid arguments, authorization failures, and service errors.
-
-Tools that access resident-specific information require application-level authorization in addition to Gateway authentication.
-
-Tools that modify records also require validation, appropriate confirmation, and protection against duplicate execution.
-
-## 11. Repository structure
-
-| Directory | Contents |
-| --- | --- |
-| `agentcore/` | AgentCore configuration, tool definitions, and knowledge retrieval adapter. |
-| `connect/flows/` | Amazon Connect contact flow assets. |
-| `integrations/` | Connect, Cases, authorization, and application adapters. |
-| `infrastructure/cloudformation/` | CloudFormation deployment stacks. |
-| `apps/api/` | Application API. |
-| `apps/web/` | Case Explorer web application. |
-| `tests/` | Unit tests and deployment-contract tests. |
-
-## 12. Local development and testing
-
-Use Python 3.12 or newer.
-
-The local checks do not require AWS credentials.
-
-### Python tests
-
-```bash
-python3 -m pytest -q
-```
-
-### Web application tests and build
-
-```bash
-cd apps/web
-npm test
-npm run build
-```
-
-### Python linting
-
-```bash
-python3 -m ruff check .
-```
-
-### Repository checks
-
-```bash
-git diff --check
-```
-
-### Infrastructure validation
-
-Validate modified SAM templates before deployment:
-
-```bash
-sam validate --template-file <template>
-```
-
-Local tests validate application behavior and deployment contracts. Testing the live integration requires deployed AWS resources and an operational Amazon Connect instance.
-
-## 13. Deployment
+## 10. Deployment
 
 Deployment prerequisites, the configuration sequence, deployment commands, and
 post-deployment verification are documented in
 [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
 
-## 14. Troubleshooting
+## 11. Troubleshooting
 
 The following table identifies configuration areas to inspect when diagnosing integration failures.
 
@@ -609,7 +508,7 @@ The following table identifies configuration areas to inspect when diagnosing in
 
 Diagnose failures at the component where the request stops progressing. A Gateway authentication failure, a Cedar policy denial, and a Lambda IAM error represent different authorization checks and require different configuration changes.
 
-## 15. Additional documentation
+## 12. Additional documentation
 
 | Document | Description |
 | --- | --- |
