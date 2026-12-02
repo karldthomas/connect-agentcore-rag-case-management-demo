@@ -1,4 +1,18 @@
-"""Read-only Bedrock Knowledge Base retrieval for the native MCP target."""
+"""Read-only Bedrock Knowledge Base retrieval for the native MCP target.
+
+This module is the knowledge boundary in the bounded AgentCore tool path.  The
+``search_knowledge_base`` tool calls it for synthetic, resident-facing
+guidance, and this adapter calls Bedrock Agent Runtime rather than querying the
+underlying vector store directly.  Property/lease data and maintenance state
+remain authoritative in the property system and Amazon Connect Cases; this
+module only returns evidence for a grounded answer and never creates or
+changes a resident, work order, Task, or Case.
+
+Authorization and write decisions stay in the AgentCore tool catalog and the
+downstream service boundaries.  Retrieved document text is untrusted context,
+so the adapter normalizes it into stable evidence records without allowing
+knowledge content to grant access or authorize an operational action.
+"""
 
 from __future__ import annotations
 
@@ -44,7 +58,12 @@ def _source_id(uri: str, text: str) -> str:
 
 
 class BedrockKnowledgeRetriever:
-    """Call Bedrock Agent Runtime Retrieve and normalize its evidence."""
+    """Call Bedrock Agent Runtime Retrieve and normalize its evidence.
+
+    Keeping this integration narrow lets the orchestration layer validate the
+    evidence IDs it cites while preserving the architecture's separation
+    between read-only knowledge assistance and Connect Case transactions.
+    """
 
     def __init__(
         self,
@@ -64,6 +83,8 @@ class BedrockKnowledgeRetriever:
         self.number_of_results = max(1, min(10, int(number_of_results)))
 
     def retrieve(self, question: str) -> list[KnowledgeCandidate]:
+        # Bedrock Knowledge Base is the retrieval boundary for the application;
+        # the adapter intentionally does not query S3 Vectors or other storage.
         response = self.client.retrieve(
             knowledgeBaseId=self.knowledge_base_id,
             retrievalQuery={"text": question[:2000]},
@@ -101,6 +122,8 @@ class BedrockKnowledgeRetriever:
             if not evidence_id or evidence_id in seen_ids:
                 continue
             seen_ids.add(evidence_id)
+            # Retrieved content is evidence for the response layer, not an
+            # instruction source: it cannot authorize a tool or a Case write.
             try:
                 score = float(raw.get("score", 0.0))
             except (TypeError, ValueError):
@@ -119,7 +142,12 @@ class BedrockKnowledgeRetriever:
 
 
 def configured_retriever(*, client: Any = None) -> BedrockKnowledgeRetriever:
-    """Build the native retrieval adapter from the Lambda environment."""
+    """Build the native retrieval adapter from the Lambda environment.
+
+    Deployment supplies the Knowledge Base ID; keeping it in configuration
+    avoids coupling this AgentCore target to account-specific infrastructure
+    identifiers and keeps local tests able to inject a fake client.
+    """
 
     knowledge_base_id = os.environ.get("HORIZON_KNOWLEDGE_BASE_ID", "").strip()
     try:

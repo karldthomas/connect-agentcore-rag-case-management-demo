@@ -1,14 +1,33 @@
-"""Connect entry metadata and the trusted native Case-write boundary.
+"""Trusted Amazon Connect maintenance transaction boundary.
 
-Amazon Connect owns the conversation through its Q in Connect orchestration
-agent and the Nova Sonic speech-to-speech transport. This Lambda is invoked
-only by Connect flow blocks: the entry invocation returns returning-caller
-metadata, and the explicit Case action resolves the caller and writes the
-authoritative Connect Case.
+The native interaction is split across clear boundaries::
 
-The model never chooses the resident, contact, authorization context, or
-write-capable property-system operation. It supplies only the confirmed issue
-details to the flow, which invokes this boundary with trusted ContactData.
+    resident -> Connect/Nova Sonic -> Q in Connect
+      guidance question -> AgentCore Gateway -> read-only knowledge target
+      maintenance request -> explicit confirmation -> Connect return-to-control
+                           -> this Lambda -> property API / Profiles / Cases
+
+Connect and Q own the live conversation: they collect the issue, decide when
+the resident has explicitly confirmed a maintenance request, and return the
+validated action to the contact flow.  This Lambda is the trusted server-side
+fulfillment for that action.
+
+The handler has two Connect flow modes:
+
+* the entry/preflight mode returns deterministic routing metadata and leaves
+  the conversation to the native Connect/Q path; and
+* ``caseAction=create`` validates the action, resolves the synthetic resident
+  through the property-management API, checks Connect Cases for an existing
+  active work order, and either appends an idempotent Case comment or creates
+  the new Case.
+
+The property API supplies resident, property, and unit context.  Customer
+Profiles supplies the customer association.  Amazon Connect Cases owns the
+durable Case and Case-managed work-order fields.  The local ``work_order``
+dictionary is only the payload written into the Case; this module does not
+create a second durable work-order store.  The Lambda then links the current
+Connect contact to the Case and returns a string map for the flow to confirm
+success or route the resident to a CSR.
 """
 
 from __future__ import annotations
@@ -81,11 +100,12 @@ def _clean_agentcore_summary(value: str, description: str) -> str:
     summary = summary.replace("**", "").replace("__", "").strip(" .!?\n\t\"'`")
     for prefix in ("summary:", "caller summary:", "issue summary:", "your issue is", "the issue is"):
         if summary.casefold().startswith(prefix):
-            summary = summary[len(prefix) :].strip(" .!?\n\t\"'`")
+            summary = summary[len(prefix):].strip(" .!?\n\t\"'`")
             break
     if not summary:
         return ""
-    normalized_description = " ".join(description.split()).strip(" .!?\n\t").casefold()
+    normalized_description = " ".join(
+        description.split()).strip(" .!?\n\t").casefold()
     normalized_summary = summary.casefold()
     if normalized_summary == normalized_description or normalized_description in normalized_summary:
         return ""
@@ -144,7 +164,7 @@ def _http_json(
     headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     base_url = _property_api_url()
-    path = url[len(base_url) :] if url.startswith(base_url) else url
+    path = url[len(base_url):] if url.startswith(base_url) else url
     try:
         return PropertyApiClient(
             base_url,
@@ -157,26 +177,40 @@ def _http_json(
 def _property_api_url() -> str:
     value = _env("HORIZON_PROPERTY_API_URL").rstrip("/")
     if not value:
-        raise VoiceFulfillmentError("HORIZON_PROPERTY_API_URL is not configured")
+        raise VoiceFulfillmentError(
+            "HORIZON_PROPERTY_API_URL is not configured")
     return value
 
 
 def _resident_context(phone: str) -> tuple[dict[str, Any], bool]:
+    # Resident identity and property context come from the authoritative
+    # synthetic property API.  The IAM-signed service request and its server-
+    # side authorization are handled by PropertyApiClient; these headers carry
+    # the integration's intended service scope, not browser/model identity.
     base_url = _property_api_url()
-    lookup = _http_json("GET", f"{base_url}/residents/by-phone/{quote(phone, safe='')}")
+    lookup = _http_json(
+        "GET", f"{base_url}/residents/by-phone/{quote(phone, safe='')}")
     residents = lookup.get("residents")
-    matches = [item for item in residents if isinstance(item, dict)] if isinstance(residents, list) else []
+    matches = [item for item in residents if isinstance(
+        item, dict)] if isinstance(residents, list) else []
     if len(matches) > 1:
-        raise VoiceFulfillmentError("the calling number matched more than one synthetic resident")
+        raise VoiceFulfillmentError(
+            "the calling number matched more than one synthetic resident")
     used_demo_fallback = False
     if matches:
         resident_id = str(matches[0].get("resident_id") or "").strip()
     else:
-        resident_id = _env("HORIZON_DEMO_RESIDENT_ID", DEFAULT_DEMO_RESIDENT_ID)
+        resident_id = _env("HORIZON_DEMO_RESIDENT_ID",
+                           DEFAULT_DEMO_RESIDENT_ID)
         used_demo_fallback = True
-        LOGGER.info("caller number was not in the fixture; using demo resident context resident_id=%s", resident_id)
+        # This fallback keeps the fictional demo callable with an unseeded
+        # caller number.  It is synthetic fixture behavior.
+
+        LOGGER.info(
+            "caller number was not in the fixture; using demo resident context resident_id=%s", resident_id)
     if not resident_id:
-        raise VoiceFulfillmentError("property API returned an incomplete resident match")
+        raise VoiceFulfillmentError(
+            "property API returned an incomplete resident match")
     context = _http_json(
         "GET",
         f"{base_url}/residents/{quote(resident_id, safe='')}",
@@ -188,7 +222,8 @@ def _resident_context(phone: str) -> tuple[dict[str, Any], bool]:
     )
     resident = context.get("resident")
     if not isinstance(resident, dict):
-        raise VoiceFulfillmentError("property API did not return resident context")
+        raise VoiceFulfillmentError(
+            "property API did not return resident context")
     return resident, used_demo_fallback
 
 
@@ -237,7 +272,13 @@ def _active_work_order(
     active_only: bool = True,
     retry_delays_seconds: tuple[float, ...] | None = None,
 ) -> dict[str, Any] | None:
-    """Find a resident's active or request-correlated work order in Cases."""
+    """Find a resident's active or request-correlated work order in Cases.
+
+    Connect Cases is searched instead of a property-system work-order table
+    because the Case fields are the durable source of truth for this workflow.
+    The bounded retry loop handles the short period in which a newly created
+    Case may not yet be visible to ``SearchCases``.
+    """
 
     domain_id = _env("HORIZON_CASES_DOMAIN_ID")
     resident_field_id = _env("HORIZON_CASE_RESIDENT_ID_FIELD_ID")
@@ -274,14 +315,19 @@ def _active_work_order(
                 work_order_id = fields.get(work_order_field_id, "").strip()
                 if not work_order_id or (expected_work_order_id and work_order_id != expected_work_order_id):
                     continue
-                status_field_id = _env("HORIZON_CASE_WORK_ORDER_STATUS_FIELD_ID")
-                status = (fields.get(status_field_id, "") if status_field_id else "").strip().lower() or "scheduled"
+                status_field_id = _env(
+                    "HORIZON_CASE_WORK_ORDER_STATUS_FIELD_ID")
+                status = (fields.get(status_field_id, "")
+                          if status_field_id else "").strip().lower() or "scheduled"
                 if active_only and status not in ACTIVE_WORK_ORDER_STATUSES:
                     continue
-                scheduled_field_id = _env("HORIZON_CASE_SCHEDULED_FOR_FIELD_ID")
+                scheduled_field_id = _env(
+                    "HORIZON_CASE_SCHEDULED_FOR_FIELD_ID")
                 technician_field_id = _env("HORIZON_CASE_TECHNICIAN_FIELD_ID")
-                description_field_id = _env("HORIZON_CASE_ISSUE_DESCRIPTION_FIELD_ID")
-                category_field_id = _env("HORIZON_CASE_ISSUE_CATEGORY_FIELD_ID")
+                description_field_id = _env(
+                    "HORIZON_CASE_ISSUE_DESCRIPTION_FIELD_ID")
+                category_field_id = _env(
+                    "HORIZON_CASE_ISSUE_CATEGORY_FIELD_ID")
                 urgency_field_id = _env("HORIZON_CASE_URGENCY_FIELD_ID")
                 return {
                     "case_id": str(case.get("caseId") or ""),
@@ -299,7 +345,8 @@ def _active_work_order(
             if not next_token:
                 break
         if attempt < len(retry_delays):
-            LOGGER.info("no active maintenance Case found resident_id=%s retry=%s", resident_id, attempt + 1)
+            LOGGER.info(
+                "no active maintenance Case found resident_id=%s retry=%s", resident_id, attempt + 1)
             time.sleep(retry_delays[attempt])
     return None
 
@@ -314,7 +361,8 @@ def _scheduled_service_time(work_order: dict[str, Any]) -> str:
     else:
         created = str(work_order.get("created_at") or "").strip()
         try:
-            scheduled = datetime.fromisoformat(created.replace("Z", "+00:00")) + timedelta(hours=48)
+            scheduled = datetime.fromisoformat(
+                created.replace("Z", "+00:00")) + timedelta(hours=48)
         except ValueError:
             scheduled = None
     if scheduled is None:
@@ -341,8 +389,12 @@ def _new_case_work_order(
     severity: str,
     request_id: str,
 ) -> dict[str, Any]:
+    # This creates a Case-field payload only.  The work-order identifier,
+    # status, schedule, and technician become part of the owning Connect Case;
+    # no separate work-order record is persisted here.
     created_at = datetime.now(timezone.utc)
-    digest = hashlib.sha256(f"{request_id}|{resident_id}|{description.casefold()}".encode("utf-8")).hexdigest()[:16]
+    digest = hashlib.sha256(
+        f"{request_id}|{resident_id}|{description.casefold()}".encode("utf-8")).hexdigest()[:16]
     return {
         "work_order_id": f"wo-{digest}",
         "resident_id": resident_id,
@@ -357,9 +409,13 @@ def _new_case_work_order(
 
 
 def _profile_arn(phone: str, resident: dict[str, Any], profiles_client: Any) -> str:
+    # Customer Profiles is the Connect customer association used by the Case.
+    # It is separate from the property API, which remains the source of
+    # resident/property/lease domain context.
     domain_name = _env("HORIZON_PROFILES_DOMAIN_NAME")
     if not domain_name:
-        raise VoiceFulfillmentError("HORIZON_PROFILES_DOMAIN_NAME is not configured")
+        raise VoiceFulfillmentError(
+            "HORIZON_PROFILES_DOMAIN_NAME is not configured")
     response = profiles_client.search_profiles(
         DomainName=domain_name,
         KeyName="_phone",
@@ -367,7 +423,8 @@ def _profile_arn(phone: str, resident: dict[str, Any], profiles_client: Any) -> 
         MaxResults=1,
     )
     items = response.get("Items") or []
-    profile_id = str(items[0].get("ProfileId")) if items and isinstance(items[0], dict) else ""
+    profile_id = str(items[0].get("ProfileId")) if items and isinstance(
+        items[0], dict) else ""
     if not profile_id:
         created = profiles_client.create_profile(
             DomainName=domain_name,
@@ -381,8 +438,10 @@ def _profile_arn(phone: str, resident: dict[str, Any], profiles_client: Any) -> 
         )
         profile_id = str(created.get("ProfileId") or "")
     if not profile_id:
-        raise VoiceFulfillmentError("Customer Profiles did not return a profile")
-    account_id = _env("AWS_ACCOUNT_ID") or boto3.client("sts").get_caller_identity()["Account"]
+        raise VoiceFulfillmentError(
+            "Customer Profiles did not return a profile")
+    account_id = _env("AWS_ACCOUNT_ID") or boto3.client(
+        "sts").get_caller_identity()["Account"]
     region = _env("AWS_REGION", "us-east-1")
     return f"arn:aws:profile:{region}:{account_id}:domains/{domain_name}/profiles/{profile_id}"
 
@@ -448,6 +507,9 @@ def _create_case(
     callback_phone: str,
     channel: str = "voice",
 ) -> dict[str, Any]:
+    # This is the authoritative write: the maintenance Case and its embedded
+    # work-order fields are created in Amazon Connect Cases with a client token
+    # so repeated execution of the same request does not create another Case.
     fields = _case_fields(
         resident,
         work_order,
@@ -462,12 +524,14 @@ def _create_case(
     domain_id = _env("HORIZON_CASES_DOMAIN_ID")
     template_id = _env("HORIZON_MAINTENANCE_TEMPLATE_ID")
     if not domain_id or not template_id:
-        raise VoiceFulfillmentError("Cases domain and maintenance template are not configured")
+        raise VoiceFulfillmentError(
+            "Cases domain and maintenance template are not configured")
     response = cases_client.create_case(
         domainId=domain_id,
         templateId=template_id,
         fields=fields,
-        clientToken=hashlib.sha256(request_id.encode("utf-8")).hexdigest()[:64],
+        clientToken=hashlib.sha256(
+            request_id.encode("utf-8")).hexdigest()[:64],
         tags={
             "horizon:channel": channel if channel in {"voice", "chat"} else "voice",
             "horizon:case-type": "maintenance",
@@ -491,30 +555,41 @@ def _connect_contact_arn(contact_id: str) -> str:
 
 
 def _ensure_case_contact(case_id: str, contact_id: str, *, cases_client: Any) -> None:
-    """Attach the current Connect contact to the owning Case idempotently."""
+    """Attach the current Connect contact to the owning Case idempotently.
+
+    The related Contact item preserves the native Case timeline and lets later
+    Case/media views find the interaction without copying contact history into
+    an application-owned store.
+    """
 
     if not str(contact_id or "").strip():
-        LOGGER.info("case contact link skipped case_id=%s: no Connect contact", case_id)
+        LOGGER.info(
+            "case contact link skipped case_id=%s: no Connect contact", case_id)
         return
     domain_id = _env("HORIZON_CASES_DOMAIN_ID")
     contact_arn = _connect_contact_arn(contact_id)
     if not domain_id or not contact_arn:
         if _env("HORIZON_ENVIRONMENT", "local").casefold() not in {"", "local", "test"}:
-            raise VoiceFulfillmentError("Connect Case contact correlation is not configured")
-        LOGGER.warning("case contact link skipped case_id=%s: missing Connect configuration", case_id)
+            raise VoiceFulfillmentError(
+                "Connect Case contact correlation is not configured")
+        LOGGER.warning(
+            "case contact link skipped case_id=%s: missing Connect configuration", case_id)
         return
     try:
         next_token = ""
         while True:
-            request: dict[str, Any] = {"domainId": domain_id, "caseId": case_id}
+            request: dict[str, Any] = {
+                "domainId": domain_id, "caseId": case_id}
             if next_token:
                 request["nextToken"] = next_token
             response = cases_client.search_related_items(**request)
             for item in response.get("relatedItems") or []:
                 if not isinstance(item, dict) or item.get("type") != "Contact":
                     continue
-                content = item.get("content") if isinstance(item.get("content"), dict) else {}
-                existing = content.get("contact") if isinstance(content.get("contact"), dict) else {}
+                content = item.get("content") if isinstance(
+                    item.get("content"), dict) else {}
+                existing = content.get("contact") if isinstance(
+                    content.get("contact"), dict) else {}
                 if str(existing.get("contactArn") or "") == contact_arn:
                     return
             next_token = str(response.get("nextToken") or "").strip()
@@ -527,9 +602,11 @@ def _ensure_case_contact(case_id: str, contact_id: str, *, cases_client: Any) ->
             content={"contact": {"contactArn": contact_arn}},
         )
     except Exception as exc:  # pragma: no cover - native service boundary.
-        LOGGER.exception("could not attach contact to Case case_id=%s", case_id)
+        LOGGER.exception(
+            "could not attach contact to Case case_id=%s", case_id)
         if _env("HORIZON_ENVIRONMENT", "local").casefold() not in {"", "local", "test"}:
-            raise VoiceFulfillmentError("could not attach the Connect contact to the Case") from exc
+            raise VoiceFulfillmentError(
+                "could not attach the Connect contact to the Case") from exc
 
 
 def _add_case_comment(
@@ -539,6 +616,9 @@ def _add_case_comment(
     callback_phone: str,
     cases_client: Any,
 ) -> None:
+    # A callback or additional issue updates the existing Case as a related
+    # Comment.  The request marker makes retries a no-op rather than producing
+    # duplicate Case activity.
     domain_id = _env("HORIZON_CASES_DOMAIN_ID")
     if not domain_id:
         raise VoiceFulfillmentError("Cases domain is not configured")
@@ -552,8 +632,10 @@ def _add_case_comment(
         for item in response.get("relatedItems") or []:
             if not isinstance(item, dict) or item.get("type") != "Comment":
                 continue
-            content = item.get("content") if isinstance(item.get("content"), dict) else {}
-            comment = content.get("comment") if isinstance(content.get("comment"), dict) else {}
+            content = item.get("content") if isinstance(
+                item.get("content"), dict) else {}
+            comment = content.get("comment") if isinstance(
+                content.get("comment"), dict) else {}
             if marker in str(comment.get("body") or ""):
                 return
         next_token = str(response.get("nextToken") or "").strip()
@@ -573,7 +655,13 @@ def _add_case_comment(
 
 
 def _connect_preflight(event: dict[str, Any]) -> dict[str, str]:
-    """Return Connect routing metadata without selecting a legacy mode."""
+    """Return Connect routing metadata without selecting a legacy mode.
+
+    This is the contact-flow entry callback
+    Native Q/Connect owns the conversation and uses its configured
+    knowledge and return-to-control tools; the entry response simply keeps the
+    flow deterministic.
+    """
 
     details = event.get("Details") if isinstance(event, dict) else {}
     details = details if isinstance(details, dict) else {}
@@ -583,7 +671,8 @@ def _connect_preflight(event: dict[str, Any]) -> dict[str, str]:
     endpoint = endpoint if isinstance(endpoint, dict) else {}
     parameters = details.get("Parameters")
     parameters = parameters if isinstance(parameters, dict) else {}
-    phone = _normalize_phone(str(endpoint.get("Address") or parameters.get("phoneNumber") or ""))
+    phone = _normalize_phone(
+        str(endpoint.get("Address") or parameters.get("phoneNumber") or ""))
 
     def response(**attributes: str) -> dict[str, str]:
         return {**attributes}
@@ -633,9 +722,11 @@ def _connect_case_parameters(event: dict[str, Any]) -> tuple[dict[str, Any], dic
 
 
 def _connect_case_description(parameters: dict[str, Any]) -> str:
-    value = " ".join(str(parameters.get("caseDescription") or parameters.get("description") or "").split())
+    value = " ".join(str(parameters.get("caseDescription")
+                     or parameters.get("description") or "").split())
     if not value:
-        raise VoiceFulfillmentError("the maintenance case description was empty")
+        raise VoiceFulfillmentError(
+            "the maintenance case description was empty")
     return value[:4000]
 
 
@@ -645,27 +736,44 @@ def _connect_create_maintenance_case(
     cases_client: Any | None = None,
     profiles_client: Any | None = None,
 ) -> dict[str, str]:
-    """Create or update the Case selected by the native Connect agent."""
+    """Fulfill the explicit ``CreateMaintenanceCase`` return-to-control action.
+
+    The upstream Connect/Q agent is responsible for collecting a concrete
+    issue and obtaining confirmation.  This function is the server-side
+    transaction boundary: it applies safety checks, resolves trusted domain
+    context, performs the existing-Case/idempotency checks, writes or updates
+    the Connect Case, and returns a flow-safe result.
+    """
 
     contact_data, parameters = _connect_case_parameters(event)
     endpoint = contact_data.get("CustomerEndpoint")
     endpoint = endpoint if isinstance(endpoint, dict) else {}
-    caller_phone = _normalize_phone(str(endpoint.get("Address") or parameters.get("phoneNumber") or ""))
-    contact_id = str(contact_data.get("ContactId") or parameters.get("contactId") or "").strip()
+    caller_phone = _normalize_phone(
+        str(endpoint.get("Address") or parameters.get("phoneNumber") or ""))
+    contact_id = str(contact_data.get("ContactId")
+                     or parameters.get("contactId") or "").strip()
     description = _connect_case_description(parameters)
-    requested_category = str(parameters.get("caseCategory") or parameters.get("category") or "")
-    requested_severity = str(parameters.get("caseSeverity") or parameters.get("severity") or "")
+    requested_category = str(parameters.get(
+        "caseCategory") or parameters.get("category") or "")
+    requested_severity = str(parameters.get(
+        "caseSeverity") or parameters.get("severity") or "")
     category = _category(description, requested_category)
     detected_severity = _severity(description, "")
-    severity = "emergency" if detected_severity == "emergency" else _severity(description, requested_severity)
+    severity = "emergency" if detected_severity == "emergency" else _severity(
+        description, requested_severity)
 
     if not caller_phone:
+        # A missing caller identity cannot safely select resident-specific
+        # context, so the flow must hand the interaction to a representative
+        # before any Profile or Case write.
         return _connect_case_result(
             created=False,
             needs_csr=True,
             message="I could not verify the calling number. I’ll connect you with a representative.",
         )
     if severity == "emergency":
+        # Emergency handling is intentionally outside the routine Case-create
+        # path; route to a human/safety workflow before performing any write.
         return _connect_case_result(
             created=False,
             needs_csr=True,
@@ -679,7 +787,8 @@ def _connect_create_maintenance_case(
     resident, _ = _resident_context(caller_phone)
     resident_id = str(resident.get("resident_id") or "").strip()
     if not resident_id:
-        raise VoiceFulfillmentError("resident context did not include a resident identifier")
+        raise VoiceFulfillmentError(
+            "resident context did not include a resident identifier")
 
     existing_work_order = _active_work_order(
         resident_id,
@@ -687,10 +796,15 @@ def _connect_create_maintenance_case(
         retry_delays_seconds=(),
     )
     if existing_work_order and existing_work_order.get("case_id"):
+        # A resident's active maintenance request already has a Case.  Preserve
+        # one durable Case by adding the new issue as a related comment and
+        # linking this contact to that same Case.
         case_id = str(existing_work_order["case_id"])
-        _add_case_comment(case_id, description, request_id, caller_phone, cases_client)
+        _add_case_comment(case_id, description, request_id,
+                          caller_phone, cases_client)
         _ensure_case_contact(case_id, contact_id, cases_client=cases_client)
-        summary = _clean_agentcore_summary(str(parameters.get("caseSummary") or ""), description) or _fallback_summary(category)
+        summary = _clean_agentcore_summary(str(parameters.get(
+            "caseSummary") or ""), description) or _fallback_summary(category)
         scheduled_for = _scheduled_service_time(existing_work_order)
         return _connect_case_result(
             created=True,
@@ -701,7 +815,8 @@ def _connect_create_maintenance_case(
             message=f"I understood that your issue is {summary}. I added it to your existing maintenance case. Your service call is scheduled for {scheduled_for}.",
         )
 
-    work_order = _new_case_work_order(resident_id, description, category, severity, request_id)
+    work_order = _new_case_work_order(
+        resident_id, description, category, severity, request_id)
     existing_request = _active_work_order(
         resident_id,
         cases_client,
@@ -710,6 +825,8 @@ def _connect_create_maintenance_case(
         retry_delays_seconds=(),
     )
     if existing_request and existing_request.get("case_id"):
+        # This covers a retry/race where the exact Case was created after the
+        # first search but before this request reached the create call.
         case_id = str(existing_request["case_id"])
         _ensure_case_contact(case_id, contact_id, cases_client=cases_client)
         return _connect_case_result(
@@ -733,8 +850,10 @@ def _connect_create_maintenance_case(
         callback_phone=caller_phone,
         channel="voice",
     )
-    _ensure_case_contact(case["case_id"], contact_id, cases_client=cases_client)
-    summary = _clean_agentcore_summary(str(parameters.get("caseSummary") or ""), description) or _fallback_summary(category)
+    _ensure_case_contact(case["case_id"], contact_id,
+                         cases_client=cases_client)
+    summary = _clean_agentcore_summary(str(parameters.get(
+        "caseSummary") or ""), description) or _fallback_summary(category)
     return _connect_case_result(
         created=True,
         action="created",
@@ -746,7 +865,12 @@ def _connect_create_maintenance_case(
 
 
 def handler(event: dict[str, Any], context: Any) -> dict[str, str]:
-    """Handle only the native Connect flow contract."""
+    """Handle only the native Connect flow contract.
+
+    Connect invokes this Lambda synchronously from its flow blocks.  Rejecting
+    other event shapes prevents a Lex fulfillment event, direct model call, or
+    unrelated Lambda invocation from accidentally reaching the Case writer.
+    """
 
     del context
     request = event if isinstance(event, dict) else {}
@@ -760,6 +884,9 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, str]:
         )
     _, parameters = _connect_case_parameters(request)
     if str(parameters.get("caseAction") or "").casefold() == "create":
+        # The flow has returned control after Q's explicit confirmation.  Any
+        # failure is converted into a CSR route rather than surfacing an
+        # unsafe partial-success response to the resident.
         try:
             return _connect_create_maintenance_case(request)
         except Exception as exc:

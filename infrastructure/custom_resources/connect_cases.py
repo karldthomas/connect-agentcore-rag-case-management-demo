@@ -7,8 +7,6 @@ represented as properties in those resource schemas:
 * associating a phone number with a contact flow;
 * configuring Cases template tag propagation.
 
-This module keeps those operations inside the CloudFormation lifecycle.  It is
-not an independent deployment path and is deliberately idempotent.
 """
 
 from __future__ import annotations
@@ -77,7 +75,8 @@ def _disassociate_phone_flow(properties: dict[str, Any], connect_client: Any) ->
             InstanceId=instance_id,
         )
     except connect_client.exceptions.ResourceNotFoundException:
-        LOGGER.info("phone-flow association already absent: %s/%s", instance_id, phone_number_id)
+        LOGGER.info("phone-flow association already absent: %s/%s",
+                    instance_id, phone_number_id)
     return {"InstanceId": instance_id, "PhoneNumberId": phone_number_id}
 
 
@@ -88,7 +87,8 @@ def _propagate_case_template_tags(properties: dict[str, Any], cases_client: Any)
     tag_key = str(properties["TagKey"])
     tag_value = str(properties["TagValue"])
 
-    current = cases_client.get_template(domainId=domain_id, templateId=template_id)
+    current = cases_client.get_template(
+        domainId=domain_id, templateId=template_id)
     update: dict[str, Any] = {
         "domainId": domain_id,
         "templateId": template_id,
@@ -122,7 +122,8 @@ def _handle(event: dict[str, Any], context: Any, *, connect_client: Any, cases_c
             data = _associate_phone_flow(properties, connect_client)
     elif action == "PropagateCaseTemplateTags":
         physical_id = f"case-template-tags:{properties['DomainId']}:{properties['TemplateId']}"
-        data = {} if request_type == "Delete" else _propagate_case_template_tags(properties, cases_client)
+        data = {} if request_type == "Delete" else _propagate_case_template_tags(
+            properties, cases_client)
     else:
         raise ValueError(f"unsupported custom-resource action: {action!r}")
     return {"PhysicalResourceId": physical_id, "Data": data}
@@ -132,11 +133,11 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     """Handle a CloudFormation custom-resource event."""
 
     try:
-        result = _handle(event, context, connect_client=_client("connect"), cases_client=_client("connectcases"))
+        result = _handle(event, context, connect_client=_client(
+            "connect"), cases_client=_client("connectcases"))
         _send_response(event, context, "SUCCESS", result["Data"])
         return result
     except Exception as exc:  # pragma: no cover - exercised by CloudFormation, not unit tests
         LOGGER.exception("CloudFormation custom resource failed")
         _send_response(event, context, "FAILED", {}, str(exc))
         raise
-
